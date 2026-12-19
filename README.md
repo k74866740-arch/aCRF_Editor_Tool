@@ -6,15 +6,16 @@ A dedicated XFDF annotation editing and copy-paste utility designed for Clinical
 Developing an aCRF often involves tedious manual copying and adjustments of PDF annotations. This tool seamlessly integrates a Python backend with a web-based frontend interface, resolving the cumbersome workflows of managing rectangular coordinates (`Rect`) and updating unique XFDF identifiers. It significantly enhances the productivity of Statistical Programmers.
 
 ## ✨ Key Features
-* **Visual Web Interface**: An intuitive HTML frontend that allows users to easily manage bookmarks and search results.
-* **Smart Copy & Paste (Ctrl+C / Ctrl+V)**: Automatically generates standardized uppercase UUIDs conforming to PDF specifications, enabling rapid duplication and multiple placements of annotations.
-* **Precision Backend Modification**: The Python backend utilizes highly efficient Regular Expressions (Regex) to target and replace only the outermost `name` attribute of the `<freetext>` tags without breaking the underlying rich text structure.
-* **Robust JSON/XFDF Parsing**: Efficiently parses rectangular coordinates (`Rect`) from XFDF files with built-in styling, fonts, and color fallback protections.
+* **Visual Web Interface & Fast PDF Streaming**: Streams PDF bytes directly via `/pdf` instead of Base64 embedding, with English UI prompts, drag-safe selection styling, bookmark navigation, and built-in QC summaries (including font mismatch detection).
+* **Smart & Cross-Session Copy & Paste (`Ctrl+C` / `Ctrl+V`)**: Generates standardized uppercase UUIDs conforming to PDF specifications with incremental placement offsets on repeated pastes. Supports copying and pasting annotations across separate browser sessions and different XFDF files via the system clipboard (`ACRF_CLIP_V1`), carrying the original `<freetext>` XML template alongside annotation properties and falling back smoothly to in-tab copy when clipboard access is unavailable.
+* **Batch Text & Font Updates with Dirty-Field Tracking**: Supports matching-text batch replacements and bulk font unification while tracking modified (`dirty`) fields so untouched XML attributes and styles remain intact across repeated saves. Global apply (`Apply to All Pages`) previews changed fields and affected counts before applying.
+* **Acrobat & Power PDF XFDF Compatibility**: Safely updates text nodes inside `<contents>` and rich-text elements with proper XML escaping, normalizes trailing empty paragraphs and line breaks exported by Power PDF, and parses style inheritance across `<span>`, `<p>`, `<body style>`, and `<defaultappearance>` (including decimal font sizes such as `10.0pt` and unquoted font families).
+* **Resilient Saving & Session Safeguards**: Preserves unparseable nodes instead of dropping them, reports explicit HTTP error responses on save failures, extends the server heartbeat timeout to 30 seconds, and warns before closing a tab with unsaved changes.
 
 ## 👤 Author
 * **Created by**: Chris Peng
 * **Development Year**: 2026
-* **Contact**: [GitHub Profile](https://github.com/k74866740-arch) | [Project Repository](https://github.com)
+* **Contact**: [GitHub Profile](https://github.com/k74866740-arch) | [Project Repository](https://github.com/k74866740-arch/aCRF_Editor_Tool)
 * **Email**: k74866740@gmail.com
 
 > 💡 **Copyright Notice**: This project is independently developed by Chris Peng. Community discussions, contributions, and usage are highly welcomed. Please ensure this attribution remains intact in any derived developments.
@@ -63,4 +64,4 @@ Since **pdf.js** and **pdf.worker.js** are already bundled within this repositor
 * `pyproject.toml` (Dependency Specification)
 * `pdf.js` & `pdf.worker.js` (Web Rendering Layer)
 
-The system defaults to port **8080**. Once running, simply open `http://127.0.0.1:8080` in your web browser, load your files, and enjoy a seamless annotation editing experience!
+The system defaults to port **8080** (and supports running multiple sessions simultaneously on distinct ports such as `8080` and `8081` for cross-session copy and paste). Once running, open `http://127.0.0.1:8080` in your web browser, load your files, and enjoy a seamless annotation editing experience!

@@ -1,92 +1,479 @@
 # ==============================================================================
 #  aCRF Editor Tool - 核心依賴模組
 # ==============================================================================
-import os, sys, re, json, time, base64, threading, webbrowser, http.server, html, socketserver
+import os, sys, re, json, time, threading, webbrowser, http.server, html, socketserver, traceback, queue, tempfile, secrets
 import xml.etree.ElementTree as ET
-
-# PDF 渲染與座標轉換核心 (PyMuPDF)
-import fitz  
+from xml.sax.saxutils import escape as xml_escape
 
 # 現代化 GUI 介面模組
 import customtkinter as ctk
-import tkinter as tk
-from tkinter import filedialog
+from tkinter import filedialog, messagebox
 
 # ============================================================
 # 1. XFDF 處理邏輯
 # ============================================================
-def parse_xfdf_to_json(xfdf_path):
-    if not os.path.exists(xfdf_path): return []
+
+# ------------------------------------------------------------
+# 1-0. XFDF 文字節點工具：只改 <contents> 與 rich text 的文字節點，不碰任何 XML 屬性
+# ------------------------------------------------------------
+# <contents> 必須完整比對標籤名稱，不可誤配 <contents-richtext>，也排除自我關閉標籤
+_CONTENTS_RE = re.compile(r'(<contents(?:\s[^>]*)?(?<!/)>)(.*?)(</contents\s*>)', re.DOTALL | re.IGNORECASE)
+_BODY_RE = re.compile(r'(<body\b[^>]*(?<!/)>)(.*?)(</body\s*>)', re.DOTALL | re.IGNORECASE)
+_TAG_SPLIT_RE = re.compile(r'(<[^>]*>)')   # split 後：偶數索引為文字節點、奇數索引為標籤
+_P_OPEN_RE = re.compile(r'<p(?:\s[^>]*)?(?<!/)>$', re.IGNORECASE)
+_P_CLOSE_RE = re.compile(r'</p\s*>$', re.IGNORECASE)
+_SPAN_OPEN_RE = re.compile(r'<span(?:\s[^>]*)?(?<!/)>$', re.IGNORECASE)
+
+
+def _norm_nl(s):
+    return (s or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _xml_text_escape(s):
+    # 跳脫 & < >，並保留 Acrobat 慣用的 \r 換行實體
+    return xml_escape(s, {"\r": "&#13;"})
+
+
+def _xml_attr_escape(s):
+    return xml_escape(s, {'"': "&quot;"})
+
+
+def _freetext_pattern(node_id=None, allow_self_closing=True):
+    """產生定位 <freetext> 區塊的 regex；group(1) 為 name。ID 一律 re.escape。
+    起始標籤必須真的包含 name；自我關閉標籤只吃到自己的 '/>'，不會吞掉下一個標註。"""
+    name = re.escape(_xml_attr_escape(str(node_id))) if node_id is not None else r'[^"]*'
+    tail = r'(?:/>|(?<!/)>.*?</freetext\s*>)' if allow_self_closing else r'(?<!/)>.*?</freetext\s*>'
+    return re.compile(rf'<freetext\b(?=[^>]*\sname="({name})")[^>]*?{tail}', re.DOTALL | re.IGNORECASE)
+
+
+def _join_richtext_paragraphs(para_texts):
+    """rich text 段落正規化（解析端與存檔比對端共用）：
+    Power PDF 會在 <span> 尾端帶 \\r/\\n，並在結尾多出只有換行的空 <p>，
+    因此每段先移除 \\r 與 \\n，再去掉尾端純空白段落，最後以單一 \\n 串接。"""
+    lines = [t.replace("\r", "").replace("\n", "") for t in para_texts]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines)
+
+
+def _richtext_body_text(body_node):
+    """解析端（ElementTree）：段落規則與存檔端 _richtext_plain 共用 _join_richtext_paragraphs。"""
+    paras = body_node.findall('.//{*}p')
+    if paras:
+        return _join_richtext_paragraphs("".join(p.itertext()) for p in paras)
+    return "".join(body_node.itertext())
+
+
+def _richtext_paragraphs(tokens):
+    paras, current = [], None
+    for i, tok in enumerate(tokens):
+        if i % 2:
+            if _P_OPEN_RE.match(tok):
+                current = {"start": i, "texts": []}
+            elif _P_CLOSE_RE.match(tok) and current is not None:
+                current["end"] = i
+                paras.append(current)
+                current = None
+        elif current is not None:
+            current["texts"].append(i)
+    return paras
+
+
+def _richtext_plain(tokens, paras):
+    """存檔端（字串）：與 _richtext_body_text 相同的串接規則。"""
+    if paras:
+        return _join_richtext_paragraphs("".join(html.unescape(tokens[i]) for i in p["texts"]) for p in paras)
+    return "".join(html.unescape(tokens[i]) for i in range(0, len(tokens), 2))
+
+
+def _pick_text_slot(tokens, text_idxs):
+    # 優先放進第一個有字的節點；沒有字時放進第一個 <span> 內；再不行就放第一個文字位置
+    for i in text_idxs:
+        if tokens[i].strip():
+            return i
+    for i in text_idxs:
+        if i > 0 and _SPAN_OPEN_RE.match(tokens[i - 1]):
+            return i
+    return text_idxs[0] if text_idxs else None
+
+
+def _render_paragraph(tokens, para, line):
+    texts = set(para["texts"])
+    slot = _pick_text_slot(tokens, para["texts"])
+    parts = []
+    for i in range(para["start"], para["end"] + 1):
+        if i == slot:
+            parts.append(_xml_text_escape(line))
+        elif i in texts and tokens[i].strip():
+            parts.append("")
+        else:
+            parts.append(tokens[i])
+    return "".join(parts)
+
+
+def _rewrite_richtext(tokens, paras, new_text):
+    """文字橫跨多個節點/段落時，依換行把新文字逐段寫回，保留原本的標籤與樣式結構。"""
+    lines = _norm_nl(new_text).split("\n")
+    out = list(tokens)
+    if not paras:
+        idxs = list(range(0, len(tokens), 2))
+        slot = _pick_text_slot(tokens, idxs)
+        for i in idxs:
+            if i == slot:
+                out[i] = _xml_text_escape("\n".join(lines))
+            elif tokens[i].strip():
+                out[i] = ""
+        return "".join(out)
+
+    for k, para in enumerate(paras):
+        rendered = _render_paragraph(tokens, para, lines[k]) if k < len(lines) else ""  # 多餘段落移除
+        for i in range(para["start"], para["end"] + 1):
+            out[i] = ""
+        out[para["start"]] = rendered
+
+    if len(lines) > len(paras):
+        # 行數多於段落：複製最後一段的結構接在後面
+        last = paras[-1]
+        sep = ""
+        if len(paras) > 1:
+            gap = "".join(tokens[paras[-2]["end"] + 1:last["start"]])
+            if not gap.strip():
+                sep = gap
+        out[last["end"]] += "".join(sep + _render_paragraph(tokens, last, line) for line in lines[len(paras):])
+    return "".join(out)
+
+
+def _replace_contents(block, old, new_text, force):
+    m = _CONTENTS_RE.search(block)
+    if not m:
+        return block, None
+    cur = html.unescape(m.group(2))
+    if old and old in cur:
+        updated = cur.replace(old, new_text)
+    elif force or _norm_nl(cur).strip() == _norm_nl(old):
+        updated = new_text
+    else:
+        return block, False
+    return block[:m.start(2)] + _xml_text_escape(updated) + block[m.end(2):], True
+
+
+def _replace_richtext(block, old, new_text, force):
+    m = _BODY_RE.search(block)
+    if not m:
+        return block, None
+    tokens = _TAG_SPLIT_RE.split(m.group(2))
+    new_inner = None
+    if old:
+        # 第一輪：所有包含舊文字的單一文字節點一併替換（每個節點只做一次 replace，不會連環展開）
+        changed = False
+        for i in range(0, len(tokens), 2):
+            cur = html.unescape(tokens[i])
+            if old in cur:
+                tokens[i] = _xml_text_escape(cur.replace(old, new_text))
+                changed = True
+        if changed:
+            new_inner = "".join(tokens)
+    if new_inner is None:
+        # 第二輪：文字橫跨多個 span / 段落時，以整段串接結果比對
+        paras = _richtext_paragraphs(tokens)
+        if force or _norm_nl(_richtext_plain(tokens, paras)).strip() == _norm_nl(old):
+            new_inner = _rewrite_richtext(tokens, paras, new_text)
+    if new_inner is None:
+        return block, False
+    return block[:m.start(2)] + new_inner + block[m.end(2):], True
+
+
+def _replace_annotation_text(block, old_text, new_text, force=False):
+    """以 origText 比對並替換文字。回傳 (新區塊, 是否完整套用)。
+    force=True 用於複製物件：比對不到時直接覆寫文字節點。"""
+    if new_text is None:
+        return block, True
+    old = (old_text or "").strip()
+    if not force and _norm_nl(old) == _norm_nl(new_text).strip():
+        return block, True  # 文字未變更
+    block, c_status = _replace_contents(block, old, new_text, force)
+    block, r_status = _replace_richtext(block, old, new_text, force)
+    statuses = [s for s in (c_status, r_status) if s is not None]
+    return block, bool(statuses) and all(statuses)
+
+
+# ------------------------------------------------------------
+# 1-0b. 欄位寫回工具：只改 dirty 欄位，其餘屬性與 CSS 原樣保留
+# ------------------------------------------------------------
+_DIRTY_FIELDS = ("text", "rect", "fontSize", "font", "isBold", "isDash", "color")
+_CSS_VALUE = r'(?:&[#\w]+;|[^;"])*'
+
+
+def _split_start_tag(block):
+    end = block.find('>') + 1
+    return block[:end], block[end:]
+
+
+def _set_start_tag_attr(block, name, value):
+    """只改寫 <freetext> 起始標籤上的屬性；不存在時補上（value 須已跳脫）。"""
+    start, rest = _split_start_tag(block)
+    pat = re.compile(r'(\s' + re.escape(name) + r'=")[^"]*(")')
+    if pat.search(start):
+        start = pat.sub(lambda m: m.group(1) + value + m.group(2), start, count=1)
+    else:
+        cut = len(start) - (2 if start.endswith('/>') else 1)
+        start = f'{start[:cut]} {name}="{value}"{start[cut:]}'
+    return start + rest
+
+
+def _remove_start_tag_attr(block, name, value=None):
+    start, rest = _split_start_tag(block)
+    val = re.escape(value) if value is not None else '[^"]*'
+    return re.sub(r'\s' + re.escape(name) + '="' + val + '"', '', start) + rest
+
+
+def _set_css(style, prop, value, add):
+    """設定 style 字串中的單一 CSS 屬性；add=False 時只更新既有宣告。"""
+    pat = re.compile(r'(?<![\w-])' + re.escape(prop) + r'\s*:' + _CSS_VALUE, re.IGNORECASE)
+    if pat.search(style):
+        return pat.sub(lambda _m: f"{prop}:{value}", style)
+    if not add:
+        return style
+    s = style.rstrip()
+    return f"{s}{'' if not s or s.endswith(';') else ';'}{prop}:{value}"
+
+
+def _set_tag_css(tag, prop, value, add):
+    m = re.search(r'(\sstyle=")([^"]*)(")', tag)
+    if m:
+        return tag[:m.start(2)] + _set_css(m.group(2), prop, value, add) + tag[m.end(2):]
+    if not add:
+        return tag
+    cut = len(tag) - (2 if tag.endswith('/>') else 1)
+    return f'{tag[:cut]} style="{prop}:{value}"{tag[cut:]}'
+
+
+def _apply_rich_style(block, prop, value):
+    """在 rich text 的 <span>（沒有 span 時改 <body>）設定 CSS 屬性，不碰 <defaultstyle>。
+    回傳 (新區塊, 是否有 rich text 可改)。"""
+    m = _BODY_RE.search(block)
+    if not m:
+        return block, False
+    tokens = _TAG_SPLIT_RE.split(m.group(2))
+    spans = [i for i in range(1, len(tokens), 2) if _SPAN_OPEN_RE.match(tokens[i])]
+    for i in spans:
+        tokens[i] = _set_tag_css(tokens[i], prop, value, add=True)
+    # 有 span 時 body / p 只更新既有宣告（維持繼承一致）；沒有 span 時由 body 帶入
+    for i in range(1, len(tokens), 2):
+        if _P_OPEN_RE.match(tokens[i]):
+            tokens[i] = _set_tag_css(tokens[i], prop, value, add=False)
+    body_tag = _set_tag_css(m.group(1), prop, value, add=not spans)
+    return block[:m.start(1)] + body_tag + "".join(tokens) + block[m.start(3):], True
+
+
+def _apply_dirty_fields(block, item, dirty, warnings, label):
+    """依 dirty 標記改寫單一 freetext 區塊（文字另由 origText 比對處理）；未標記的欄位完全不動。"""
+    if dirty.get("rect"):
+        r = [float(v) for v in item['rect']]
+        block = _set_start_tag_attr(block, "rect", f"{r[0]:.6f},{r[1]:.6f},{r[2]:.6f},{r[3]:.6f}")
+    if dirty.get("color") and item.get("color"):
+        block = _set_start_tag_attr(block, "color", _xml_attr_escape(str(item["color"])))
+    if dirty.get("isDash"):
+        if item.get("isDash"):
+            block = _set_start_tag_attr(block, "dashes", "2,2")
+            block = _set_start_tag_attr(block, "style", "dash")
+        else:
+            block = _remove_start_tag_attr(block, "style", "dash")
+            block = _remove_start_tag_attr(block, "dashes")
+    if dirty.get("fontSize") and item.get("fontSize") not in (None, ""):
+        fs = float(item["fontSize"])
+        block = re.sub(r'font-size:\s*\d+\.?\d*pt', f'font-size:{fs:.2f}pt', block)
+        block = re.sub(r'(\d+\.?\d*)\s+Tf', f'{fs:.1f} Tf', block)
+        body_m = _BODY_RE.search(block)
+        if body_m and not re.search(r'font-size\s*:', body_m.group(1) + body_m.group(2), re.IGNORECASE):
+            # rich text 完全沒有宣告字級（繼承 defaultstyle）時，依原結構補在 span（無 span 時在 body）
+            block, _ = _apply_rich_style(block, "font-size", f"{fs:.2f}pt")
+    if dirty.get("font"):
+        name = re.sub(r'[\'"`;<>&\\]', '', str(item.get("font") or "")).strip()
+        if name:
+            block, ok = _apply_rich_style(block, "font-family", f"'{name}'")
+            if not ok:
+                warnings.append(f"{label}: 此標註沒有 rich text 樣式，字型修改未套用")
+    if dirty.get("isBold"):
+        bold = bool(item.get("isBold"))
+        block, ok = _apply_rich_style(block, "font-weight", "bold" if bold else "normal")
+        if not ok and bold:
+            warnings.append(f"{label}: 此標註沒有 rich text 樣式，粗體修改未套用")
+    return block
+
+
+def _style_props(style):
+    """把 CSS style 字串拆成 {屬性: 值}（屬性名轉小寫）。"""
+    props = {}
+    for part in (style or "").split(";"):
+        if ":" in part:
+            k, v = part.split(":", 1)
+            props[k.strip().lower()] = v.strip()
+    return props
+
+
+def _first_family(value):
+    """font-family 清單取第一個字型名稱，去掉引號。"""
+    return (value or "").split(",")[0].strip().strip("'\"").strip()
+
+
+def _is_bold_weight(weight):
+    w = (weight or "").strip().lower()
+    return w in ("bold", "bolder") or (w.isdigit() and int(w) >= 600)
+
+
+def _css_pt(value):
+    """解析 CSS font-size（支援小數，如 10.0pt）；無法解析時回傳 None。"""
+    m = re.match(r'\s*(\d+(?:\.\d+)?)\s*pt\b', value or "", re.IGNORECASE)
+    return float(m.group(1)) if m else None
+
+
+def _richtext_font_info(body_node, base=None):
+    """依 CSS 繼承規則（defaultstyle → body → p → span）找出「實際有文字」的節點所用的樣式。
+    沒有 <span> 時文字直接在 <p> 內，樣式則由 <p> / <body style> 繼承；base 為 <defaultstyle> 的預設值。
+    回傳 (字型清單[依出現順序、不重複], 是否粗體, 是否有文字, 第一個有字節點的字級或 None)。"""
+    base = base or {}
+    fonts, state = [], {"bold": False, "text": False, "size": None}
+
+    def note(fam, weight, size):
+        if not state["text"]:
+            state["size"] = size
+        state["text"] = True
+        if fam and fam not in fonts:
+            fonts.append(fam)
+        if _is_bold_weight(weight):
+            state["bold"] = True
+
+    def walk(el, fam, weight, size):
+        props = _style_props(el.attrib.get("style"))
+        fam = _first_family(props.get("font-family")) or fam
+        weight = props.get("font-weight") or weight
+        size = _css_pt(props.get("font-size")) or size
+        if (el.text or "").strip():
+            note(fam, weight, size)
+        for child in el:
+            walk(child, fam, weight, size)
+            if (child.tail or "").strip():
+                note(fam, weight, size)
+
+    walk(body_node, base.get("family", ""), base.get("weight", ""), base.get("size"))
+    return fonts, state["bold"], state["text"], state["size"]
+
+
+def _defaultstyle_info(node):
+    """讀取 <defaultstyle>（font-family / font-size / font-weight 或 font 簡寫）。"""
+    ds = node.find('.//{*}defaultstyle')
+    props = _style_props(ds.text if ds is not None else "")
+    info = {"family": _first_family(props.get("font-family")),
+            "size": _css_pt(props.get("font-size")),
+            "weight": props.get("font-weight", "")}
+    m = re.match(r'\s*(?:(bold|bolder|normal|[1-9]00)\s+)?(.+?)\s+(\d+(?:\.\d+)?)pt', props.get("font", ""), re.IGNORECASE)
+    if m:
+        info["family"] = info["family"] or _first_family(m.group(2))
+        info["size"] = info["size"] or float(m.group(3))
+        info["weight"] = info["weight"] or (m.group(1) or "")
+    return info
+
+
+def _defaultstyle_family(node):
+    """沒有 rich text 文字時，退而讀取 <defaultstyle> 的 font-family 或 font 簡寫。"""
+    return _defaultstyle_info(node)["family"]
+
+
+class SaveRefused(Exception):
+    """原始 XFDF 無法解析時拒絕存檔，避免以殘缺資料覆寫輸出檔。"""
+
+
+_CLIP_MAX_LEN = 64 * 1024
+_CLIP_STRIP_ATTRS = ("inreplyto", "irt", "replyType")
+_POPUP_RE = re.compile(r'<popup\b[^>]*?(?:/>|(?<!/)>.*?</popup\s*>)', re.DOTALL | re.IGNORECASE)
+
+
+def _clip_template(xml):
+    """驗證跨 session 剪貼簿帶來的 <freetext> 原始區塊（不可信資料）；通過時回傳清理後的區塊，否則回傳 None。"""
+    if not isinstance(xml, str) or not xml or len(xml) > _CLIP_MAX_LEN:
+        return None
+    block = xml.strip()
+    if "<!" in block or "<?" in block:
+        return None
+    if not re.fullmatch(r'<freetext\b[^>]*(?<!/)>.*</freetext\s*>', block, re.DOTALL | re.IGNORECASE):
+        return None
     try:
-        tree = ET.parse(xfdf_path)
-        root = tree.getroot()
-        annots = []
-        for node in root.iter():
-            tag_name = node.tag.split('}')[-1].lower()
-            if tag_name == "freetext" and 'rect' in node.attrib:
-                r_str = node.attrib.get('rect')
-                r = [float(x) for x in r_str.split(',')]
-                annot_id = node.attrib.get('name', 'id-' + str(len(annots)))
+        root = ET.fromstring(f'<xfdf xmlns="http://adobe.com">{block}</xfdf>')
+    except ET.ParseError:
+        return None
+    children = list(root)
+    if len(children) != 1 or children[0].tag.split('}')[-1].lower() != "freetext":
+        return None
+    for attr in _CLIP_STRIP_ATTRS:
+        block = _remove_start_tag_attr(block, attr)
+    return _POPUP_RE.sub("", block)
+
+
+def parse_xfdf_to_json(xfdf_path, report=None):
+    """解析 XFDF 為前端 JSON。report（可選 dict）會被填入：
+    fatal（整份檔案無法解析的原因或 None）、skipped（被略過的標註 name）、warnings。
+    單一標註解析失敗只會略過該標註；存檔時被略過的原始節點會原樣保留。"""
+    if report is None:
+        report = {}
+    report.update(fatal=None, skipped=[], warnings=[])
+    if not os.path.exists(xfdf_path):
+        report["fatal"] = f"XFDF 檔案不存在: {xfdf_path}"
+        return []
+    try:
+        root = ET.parse(xfdf_path).getroot()
+    except Exception as e:
+        report["fatal"] = f"XFDF 解析失敗: {type(e).__name__}: {e}"
+        print(report["fatal"])
+        return []
+
+    annots = []
+    seen_names = set()
+    for node in root.iter():
+        tag_name = node.tag.split('}')[-1].lower()
+        if tag_name == "freetext":
+            annot_id = node.attrib.get('name')
+            try:
+                if not annot_id:
+                    raise ValueError("缺少 name 屬性，無法安全回寫")
+                if annot_id in seen_names:
+                    raise ValueError("name 重複，僅載入第一個")
+                seen_names.add(annot_id)
+                r = [float(x) for x in node.attrib['rect'].split(',')]
+                if len(r) != 4:
+                    raise ValueError(f"rect 格式錯誤: {node.attrib['rect']}")
                 page_idx = int(node.attrib.get('page', 0))
-                
+
                 node_xml = ET.tostring(node, encoding='unicode')
-                
-                # ============================================================
-                # 💡 【新增：深層粗體掃描】
-                # 直接將 XML 壓縮去除空格並轉小寫，強力捕捉 "font-weight:bold"
-                # ============================================================
-                is_bold_in_xml = False
 
-                # 1. 優先檢查外層 freetext 節點本身的 style 屬性
-                node_style = node.attrib.get('style', '').replace(" ", "").lower()
-                if "font-weight:bold" in node_style:
-                    is_bold_in_xml = True
+                # 字型、粗體、字級：依 span → p → body style → defaultstyle 的繼承順序解析（支援無 span 的結構）
+                ds_info = _defaultstyle_info(node)
+                body_node = node.find('.//{*}body')
+                if body_node is not None:
+                    # 字型的 defaultstyle 退回仍由下方 found_fonts 處理，避免與 rich text 字型混成 fontMixed
+                    rich_base = {"size": ds_info["size"], "weight": ds_info["weight"]}
+                    span_fonts, is_bold_in_xml, has_rich_text, rich_size = _richtext_font_info(body_node, rich_base)
                 else:
-                    # 2. 檢查內部富文本 (Rich Text) 的 span 標籤
-                    spans = node.findall('.//{*}span')
-                    for span in spans:
-                        span_style = span.attrib.get('style', '').replace(" ", "").lower()
-                        
-                        # 關鍵加強：取得該 span 內部的文字，並去除所有空白與換行
-                        span_text = "".join(span.itertext()).strip()
-                        
-                        # 只有在 span 裡面「真的有實質文字」時，它的粗體設定才有效
-                        if "font-weight:bold" in span_style and span_text:
-                            is_bold_in_xml = True
-                            break  # 只要有一個真正有字的 span 是粗體，就認定是粗體
+                    span_fonts, is_bold_in_xml, has_rich_text, rich_size = [], False, False, None
+                if not has_rich_text:
+                    is_bold_in_xml = _is_bold_weight(ds_info["weight"])
+                    # 沒有 rich text 文字時，才去看傳統 PDF 指令
+                    da_node = node.find('.//{*}defaultappearance')
+                    da = (da_node.text or "").lower() if da_node is not None else ""
+                    if "bold" in da or "co-bd" in da:
+                        is_bold_in_xml = True
 
-                    # 3. 兜底檢查：如果完全沒有富文本 span（單純文字），才去看傳統 PDF 指令
-                    if not spans:
-                        da = node.attrib.get('defaultappearance', '').lower()
-                        if "bold" in da or "co-bd" in da:
-                            is_bold_in_xml = True
-                
-                # 3. 搜尋字體大小
-                font_size = 12.0
-                # 直接掃描 text-decoration 後面緊跟著的 font-size
-                target_match = re.search(r'text-decoration:[^>]*?font-size:\s*(\d+\.?\d*)pt', node_xml)
-                
-                if target_match:
-                    # 如果精準匹配成功，直接採用這個決定內文的大小
-                    font_size = float(target_match.group(1))
-                else:
-                    # 兜底：如果完全沒有這種富文本結構，才去看傳統 PDF 指令
+                # 3. 字體大小：rich text（含繼承）→ defaultstyle → 最後才退回 defaultappearance 的 Tf
+                font_size = rich_size or ds_info["size"]
+                if font_size is None:
                     fs_match = re.search(r'(\d+\.?\d*)\s*Tf', node_xml)
-                    if fs_match:
-                        font_size = float(fs_match.group(1))
+                    font_size = float(fs_match.group(1)) if fs_match else 12.0
 
-                # --- 3.5 新增：搜尋字體樣式 (Font Family) ---
-                font_family = "未定義"
-                if 'Arial' in node_xml:
-                    font_family = "Arial"
-                else:
-                    all_fonts = re.findall(r"font-family:\s*['\"]?([^'\";>]+)['\"]?", node_xml)
-                    if len(all_fonts) >= 2:
-                        font_family = all_fonts[1].strip()
-                    elif len(all_fonts) == 1:
-                        font_family = all_fonts[0].strip()
-                    else:
-                        font_family = "Error"
+                # --- 3.5 字體樣式 (Font Family)：取有文字的 span 實際字型（含 CSS 繼承）---
+                # 找不到時保留空值（前端顯示 Unknown）；多種字型以 " / " 串接並標記 fontMixed
+                found_fonts = span_fonts or [f for f in [_defaultstyle_family(node)] if f]
+                font_family = " / ".join(found_fonts)
+                font_mixed = len(found_fonts) > 1
                 # ------------------------------------------
 
                 # --- 3.6 新增：動態抓取 MSG 2.0 規範的顏色與不透明度 ---
@@ -107,10 +494,9 @@ def parse_xfdf_to_json(xfdf_path):
                 content_node = node.find('.//{*}contents')
                 if content_node is not None:
                     text_content = content_node.text or ""
-                if not text_content:
-                    body_node = node.find('.//{http://www.w3.org/1999/xhtml}body')
-                    if body_node is not None:
-                        text_content = "".join(body_node.itertext())
+                if not text_content and body_node is not None:
+                    # 多段落以 \n 串接，與存檔端比對規則一致
+                    text_content = _richtext_body_text(body_node)
 
                 annots.append({
                     "id": annot_id, 
@@ -118,265 +504,145 @@ def parse_xfdf_to_json(xfdf_path):
                     "rect": r, 
                     "type": tag_name, 
                     "text": text_content.strip(),
+                    "origText": text_content.strip(),  # 載入時凍結、永不變動的原始文字（存檔比對基準）
                     "fontSize": font_size,
                     "font": font_family,       # 將抓到的字體傳給前端
                     "isBold": is_bold_in_xml,  # 💡 【關鍵傳遞】：將粗體 Boolean 狀態回傳給網頁
                     "color": xfdf_color,
                     "borderStyle": border_style,
-                    "isDash": is_dash_in_xml
+                    "isDash": is_dash_in_xml,
+                    "fontMixed": font_mixed    # 同一標註含多種字型（QC 視為字型不一致）
                 })
-        return annots
-    except Exception as e:
-        print(f"解析錯誤: {e}"); return []
+            except Exception as e:
+                label = annot_id or "(未命名)"
+                msg = f"略過無法解析的標註 [{label}]: {type(e).__name__}: {e}"
+                print(f"[警告] {msg}")
+                report["skipped"].append(label)
+                report["warnings"].append(msg)
+    return annots
     
 def save_json_to_xfdf(json_data, original_xfdf, output_xfdf):
+    """成功時回傳警告清單 (list[str])；失敗時拋出例外，由 /save 轉成 HTTP 500。
+    原始 XFDF 無法解析時拋出 SaveRefused（/save 轉成 HTTP 409，拒絕存檔）。
+    既有標註只改寫前端 dirty 標記的欄位；缺少 dirty 的舊版資料視為全部欄位都要寫回。"""
     try:
+        report = {}
+        # 只有成功載入的標註才允許被修改或刪除；解析時被略過的節點原樣保留
+        loaded_ids = {a["id"] for a in parse_xfdf_to_json(original_xfdf, report)}
+        if report["fatal"]:
+            raise SaveRefused(report["fatal"])
         with open(original_xfdf, 'r', encoding='utf-8') as f:
             content = f.read()
-        
-        current_ids = [str(item['id']) for item in json_data]
-        new_annotations_to_append = [] # 用來收集全新複製出來的物件
-        
+        # 保留未修改的原始內容：複製物件一律以原始母體為範本，確保 origText 比對得到
+        original_content = content
+        warnings = []
+
+        current_ids = {str(item['id']) for item in json_data}
+        new_annotations_to_append = []  # 用來收集全新複製出來的物件
+
         for item in json_data:
             node_id = str(item['id'])
-            r = item['rect']
-            new_fs = float(item.get('fontSize', 8.0))
-            new_rect_str = f"{r[0]:.6f},{r[1]:.6f},{r[2]:.6f},{r[3]:.6f}"
-
-            # 💡【關鍵新增】：從前端傳進來的最新文字與粗體狀態
-            old_text = item.get('oldText', None)
+            label = f"P.{int(item.get('page', 0)) + 1} [{node_id}]"
+            dirty = item.get('dirty')
+            if not isinstance(dirty, dict):
+                dirty = dict.fromkeys(_DIRTY_FIELDS, True)  # 舊版資料：全部欄位寫回
+            # 文字比對基準：載入時凍結、永不變動的 origText（相容舊欄位 oldText）
+            old_text = item.get('origText', item.get('oldText', None))
             new_text = item.get('text', None)
-            is_bold = item.get('isBold', False)
-            is_dash = item.get('isDash', False)
-            new_font = item.get('font', None) 
 
-            # 1. 嘗試找出該 ID 的完整 freetext 區塊 (修改既有物件)
-            pattern = rf'(<freetext[^>]+?name="{node_id}".*?</freetext>)'
-            match = re.search(pattern, content, flags=re.DOTALL | re.IGNORECASE)
-            
+            # 1. 找出該 ID 的完整 freetext 區塊 (修改既有物件；ID 已 re.escape，支援自我關閉標籤)
+            match = _freetext_pattern(node_id).search(content)
+
             if match:
-                block = match.group(1)
+                block = match.group(0)
+                # 文字：以 origText 比對，只替換 <contents> 與 rich text 中符合的文字節點（不碰屬性、已跳脫）
+                block, text_ok = _replace_annotation_text(block, old_text, new_text)
+                if not text_ok:
+                    warnings.append(f"{label}: 找不到原始文字「{(old_text or '').strip()}」，文字修改未套用")
+                # 其他欄位：只改寫 dirty 欄位，其餘屬性與 CSS（含 defaultstyle）原樣保留
+                block = _apply_dirty_fields(block, item, dirty, warnings, label)
+                # 寫回主內容（以位置精準置換，避免同內容區塊被重複替換）
+                content = content[:match.start()] + block + content[match.end():]
 
-                # 根據最新狀態動態補上或移除虛線標籤
-                is_dash_requested = item.get('isDash', False)
-
-                if is_dash_requested:
-                    # 【情況 A：使用者想要變虛線】
-                    if 'style="dash"' in block or 'dashes="2,2"' in block:
-                        # 如果原本就是虛線，什麼都不用動
-                        pass
-                    else:
-                        # 如果原本沒有虛線屬性，直接在必有的 subject="Text Box" 後面插隊塞入
-                        # 注意：我們在 dashes 前面補一個空格，確保符合 XML 格式
-                        subject_anchor = 'subject="Text Box"'
-                        if subject_anchor in block:
-                            block = block.replace(subject_anchor, subject_anchor + ' dashes="2,2" style="dash"')
-                else:
-                    # 【情況 B：使用者想要變實線（不加虛線）】
-                    # 不管順序如何，精準地把這兩個特定屬性字串連同前面的空格一併拔除
-                    if ' style="dash"' in block:
-                        block = block.replace(' style="dash"', '')
-                    if ' dashes="2,2"' in block:
-                        block = block.replace(' dashes="2,2"', '')
-                    # 兜底防護：防止沒有空格的變體殘留
-                    if 'style="dash"' in block:
-                        block = block.replace('style="dash"', '')
-                    if 'dashes="2,2"' in block:
-                        block = block.replace('dashes="2,2"', '')
-
-                if 'color' in item and item['color']:
-                    new_color = item['color']
-                else:
-                    orig_color_match = re.search(r'color="([^"]+)"', block)
-                    new_color = orig_color_match.group(1) if orig_color_match else "#FFFF96"
-
-                # 不論原本是 #FAFF9B 還是其他舊色，全面動態換成前端使用者選定的 new_color
-                block = re.sub(r'color="#[A-Fa-f0-9]{6}"', f'color="{new_color}"', block)
-                
-                # A. 替換所有 style 中的 font-size: 12.00pt
-                block = re.sub(r'font-size:\s*\d+\.?\d*pt', f'font-size:{new_fs:.2f}pt', block)
-                
-                # B. 替換 defaultappearance 中的 12 Tf (PDF 指令格式)
-                block = re.sub(r'(\d+\.?\d*)\s+Tf', f'{new_fs:.1f} Tf', block)
-                
-                # C. 替換最外層的 rect 屬性
-                block = re.sub(r'rect="[^"]+"', f'rect="{new_rect_str}"', block)
-                
-                # ============================================================
-                # 💡【純字串精準切片方案】：完全不用正則、不用 old_text
-                # ============================================================
-                if old_text:
-                    # 1. 為了防止看不見的隱藏空格干擾，先嘗試最單純的直接取代
-                    block = block.replace(old_text, new_text)
-                    
-                    # 2. 【核心防護】如果還是沒換成功，代表 XFDF 內部可能帶有隱藏的空白字元
-                    # 我們幫前端傳過來的 old_text 進行去空白、或是將其兩側也納入考慮
-                    cleaned_old = old_text.strip()
-                    if cleaned_old in block:
-                        block = block.replace(cleaned_old, new_text)
-
-                if old_text and new_text:
-                    if old_text in block:
-                        block = block.replace(old_text, new_text)
-                    elif old_text.strip() in block:
-                        block = block.replace(old_text.strip(), new_text)
-
-                # ============================================================
-                # 【條件式 replace 方案】必須含有 text-decoration 才可以取代
-                # ============================================================
-                if new_font and isinstance(new_font, str):
-                    current_font_name = new_font.strip()
-                    
-                    # 1. 尋找所有 freetext 區塊中必備的富文本樣式起始點
-                    style_anchor = 'style="font-size:'
-                    f_start = block.find(style_anchor)
-                    
-                    if f_start != -1:
-                        # 2. 往下尋找該 style 屬性結尾的雙引號
-                        f_end = block.find('"', f_start + len(style_anchor))
-                        
-                        if f_end != -1 and f_end > f_start:
-                            # 3. 提取出目前的舊樣式字串 (例如：style="font-size:12.00pt;font-family:'Helvetica'")
-                            old_style_chunk = block[f_start : f_end + 1]
-                            
-                            # 4. 拼裝出結構完全對齊、僅抽換字體的新樣式字串
-                            # 同時保留您在上方已經算好的新字體大小 (new_fs)
-                            new_style_chunk = f'style="font-size:{new_fs:.2f}pt;font-family:\'{current_font_name}\'"'
-                            
-                            # 5. 純粹的 1 次 replace 置換，有 style="font-size: 保護，絕不越界誤殺！
-                            block = block.replace(old_style_chunk, new_style_chunk, 1)
-
-                # ============================================================
-                # 💡【純粹替換 2】：根據粗體狀態，單純取代關鍵字
-                # ============================================================
-                # 1. 先確認前端最新的粗體狀態
-                is_bold_requested = item.get('isBold', False)
-                
-                # 2. 安全無損的精準取代邏輯
-                if is_bold_requested:
-                    # 【情況 A：使用者想要變粗體】
-                    if "font-weight:normal" in block:
-                        # 如果原本有寫 normal，直接改為 bold
-                        block = block.replace("font-weight:normal", "font-weight:bold")
-                    elif "font-weight:bold" in block:
-                        # 如果本來就是 bold，什麼都不用動
-                        pass
-                    else:
-                        # 【最關鍵的核心修復】：如果原本完全沒有 font-weight！
-                        # 我們不盲目覆蓋，而是利用一定會存在的 "font-family" 作為定錨點，
-                        # 在它前面「精準插隊」塞入 font-weight:bold;
-                        # 同時支援單引號或雙引號的 'Arial' 或 "Arial"
-                        if "font-family:" in block:
-                            block = block.replace("font-family:", "font-weight:bold;font-family:")
-                else:
-                    # 【情況 B：使用者想要變正常體（不加粗）】
-                    if "font-weight:bold" in block:
-                        # 如果原本是粗體，直接改為 normal
-                        block = block.replace("font-weight:bold", "font-weight:normal")
-                    elif "font-weight:normal" in block:
-                        # 本來就是 normal，不用動
-                        pass
-                    else:
-                        # 如果原本就沒有寫，代表本來就是正常體，也不用動
-                        pass
-
-                # 寫回主內容
-                content = content.replace(match.group(1), block)
+            elif node_id in loaded_ids:
+                # 已載入卻定位不到：不可當成新物件複製一份，避免產生重複標註
+                warnings.append(f"{label}: 在原始 XFDF 中定位不到此標註，修改未套用")
 
             else:
                 # ============================================================
-                # 💡【複製物件宇宙終極完全體 - 消除空白 Bug 版】：
-                # 完全沿用原本 match 分支中最穩定的正則雷射方案，不手動拼湊 XML 內部結構
-                # 100% 保證 Kofax 順暢讀取，徹底消滅字體重複與文字空白問題！
+                # 複製物件：一律以「未修改」的原始母體區塊為範本，只替換 name，
+                # 再寫入頁碼、時間與 dirty 欄位（位置與顏色一律寫入）
                 # ============================================================
                 source_id = item.get('sourceId', None)
                 new_block = ""
-                
-                # 安全轉型
-                s_color = str(item.get('color', '#FFFFAA')).upper()
-                s_page = str(page_idx) if 'page_idx' in locals() else str(item.get('page', 0))
-                s_rect = str(new_rect_str) 
-                s_node = str(node_id)
-                
-                if source_id:
-                    # 1. 嘗試去原始 XFDF 檔案中尋找指定的母體標籤
-                    src_pattern = rf'(<freetext[^>]+?name="{source_id}".*?</freetext>)'
-                    src_match = re.search(src_pattern, content, flags=re.DOTALL | re.IGNORECASE)
-                    
-                    if src_match:
-                        new_block = src_match.group(1)
-                        # 2. 替換 Unique ID
-                        new_block = new_block.replace(f'name="{source_id}"', f'name="{s_node}"')
+                template_is_source = False  # True：範本就是母體標註，可用 origText 精準比對文字
+                s_node = _xml_attr_escape(str(node_id))
+                template = None
+
+                # 0. 跨 session 貼上：優先採用剪貼簿帶來、且通過驗證的母體原始區塊
+                src_xml = item.get('srcXml')
+                if src_xml:
+                    template = _clip_template(src_xml)
+                    if template:
+                        template_is_source = True
                     else:
-                        # 3. 多代複製防護
-                        any_pattern = r'(<freetext[^>]+?name="([^"]+)".*?</freetext>)'
-                        any_match = re.search(any_pattern, content, flags=re.DOTALL | re.IGNORECASE)
-                        if any_match:
-                            orig_any_id = any_match.group(2)
-                            new_block = any_match.group(1)
-                            new_block = new_block.replace(f'name="{orig_any_id}"', f'name="{s_node}"')
-                
+                        warnings.append(f"{label}: 剪貼簿附帶的 XML 範本驗證失敗，改用原本範本邏輯")
+
+                if template is None and source_id:
+                    # 1. 從原始 XFDF 內容尋找母體標籤（ID 已 re.escape，排除自我關閉標籤）
+                    tpl_match = _freetext_pattern(source_id, allow_self_closing=False).search(original_content)
+                    if tpl_match:
+                        template_is_source = True
+                    else:
+                        # 2. 找不到母體時借用第一個 freetext 當範本
+                        tpl_match = _freetext_pattern(None, allow_self_closing=False).search(original_content)
+                    if tpl_match:
+                        template = tpl_match.group(0)
+
+                if template:
+                    # 3. 只改寫起始標籤內的 name（Unique ID）
+                    new_block = _set_start_tag_attr(template, "name", s_node)
+
                 if new_block:
-                    # 4. 【外殼基本屬性更新】：換掉 rect、page、color 與時間
-                    new_block = re.sub(r'rect="[^"]+"', f'rect="{s_rect}"', new_block)
-                    new_block = re.sub(r'page="[^"]+"', f'page="{s_page}"', new_block)
-                    new_block = re.sub(r'color="#[A-Fa-f0-9]{6}"', f'color="{s_color}"', new_block)
-                    current_time_str = f"D:{time.strftime('%Y%m%d%H%M%S')}+08'00'"
-                    new_block = re.sub(r'date="[^"]+"', f'date="{current_time_str}"', new_block)
-                    
-                    # 5. 【連動 Panel 屬性修改】：處理字體大小、虛線與粗體
-                    new_block = re.sub(r'font-size:\s*\d+\.?\d*pt', f'font-size:{new_fs:.2f}pt', new_block)
-                    new_block = re.sub(r'(\d+\.?\d*)\s+Tf', f'{new_fs:.1f} Tf', new_block)
-                    
-                    if is_dash:
-                        if 'style="dash"' not in new_block and 'dashes="2,2"' not in new_block:
-                            subject_anchor = 'subject="Text Box"'
-                            if subject_anchor in new_block:
-                                new_block = new_block.replace(subject_anchor, subject_anchor + ' dashes="2,2" style="dash"')
-                    else:
-                        new_block = new_block.replace(' style="dash"', '').replace(' dashes="2,2"', '')
-                        new_block = new_block.replace('style="dash"', '').replace('dashes="2,2"', '')
-                    
-                    if is_bold:
-                        if "font-weight:normal" in new_block:
-                            new_block = new_block.replace("font-weight:normal", "font-weight:bold")
-                        elif "font-weight:bold" not in new_block and "font-family:" in new_block:
-                            new_block = new_block.replace("font-family:", "font-weight:bold;font-family:")
-                    else:
-                        if "font-weight:bold" in new_block:
-                            new_block = new_block.replace("font-weight:bold", "font-weight:normal")
-                    
-                    # 🎯 ============================================================
-                    # ⚡【終極文字更換防護】：完全複製你原本 match 區塊內大獲成功的文字替換代碼
-                    # ============================================================
-                    if old_text:
-                        # 先嘗試最單純的直接取代內文
-                        new_block = new_block.replace(old_text, new_text)
-                        
-                        cleaned_old = old_text.strip()
-                        if cleaned_old in new_block:
-                            new_block = new_block.replace(cleaned_old, new_text)
-                    
-                    # 兜底防護：萬一 old_text 對不上，直接用正則精準重刷 <contents> 的純文字內容
-                    new_block = re.sub(r'(<contents[^>]*>).*?(</contents>)', f'\\1{new_text}\\2', new_block, flags=re.DOTALL)
-                    
-                    # 關鍵：利用正則，只清洗最深層富文本 span 夾住的文字內容，絕不破壞外層結構
-                    # 先排除空文字狀況，確保只針對有字的地方做精準單一取代
-                    if new_text:
-                        new_block = re.sub(r'(<span[^>]*>).*?(</span>)', f'\\1{new_text}\\2', new_block, count=1, flags=re.DOTALL)
-                
+                    if new_text is not None:
+                        # 範本為母體：以 origText 比對替換，對不到時整段覆寫；範本不是母體時直接整段覆寫
+                        new_block, _ = _replace_annotation_text(
+                            new_block, old_text if template_is_source else "", new_text, force=True)
+                    # 範本為母體：沿用母體樣式，只寫回 dirty 欄位（位置與顏色一律寫入）；
+                    # 範本不是母體：樣式來自別的標註，全部欄位依前端值寫入
+                    copy_dirty = (dict(dirty, rect=True, color=True) if template_is_source
+                                  else dict.fromkeys(_DIRTY_FIELDS, True))
                 else:
-                    # 6. 安全兜底（全檔案無任何標註時才啟用）
-                    font_weight_style = "font-weight:bold;" if is_bold else "font-weight:normal;"
-                    new_block = f'<freetext rect="{s_rect}" creationdate="" name="{s_node}" opacity="1" color="{s_color}" flags="print" date="D:{time.strftime("%Y%m%d%H%M%S")}+08\'00\'" title="User" subject="Text Box" rotation="0" page="{s_page}" width="1" head="None" fringe="0.000000,0.000000,0.000000,0.000000"><contents-richtext><body xmlns="http://w3.org" xmlns:xfa="http://xfa.org" xfa:APIVersion="Acrobat:7.0.0" xfa:spec="2.0.2" style="font-size:12.00pt;font-family:\'Helvetica\'"><p><span style="text-decoration:;{font_weight_style}font-style:normal;font-family:\'Arial\'">{new_text}</span></p></body></contents-richtext><defaultappearance>0.000000 0.000000 0.000000 rg /Helv 12.0 Tf</defaultappearance><defaultstyle>text-decoration:;font-size:12.00pt;font-family:\'Helvetica\'</defaultstyle></freetext>'
-                
+                    # 4. 安全兜底（找不到任何可用範本時才啟用）：全部欄位依前端值寫入
+                    safe_text = _xml_text_escape(new_text or "")
+                    new_block = (
+                        f'<freetext rect="0,0,0,0" creationdate="" name="{s_node}" opacity="1" color="#FFFFAA" flags="print" '
+                        f'date="" title="User" subject="Text Box" rotation="0" page="0" width="1" head="None" '
+                        f'fringe="0.000000,0.000000,0.000000,0.000000"><contents-richtext>'
+                        f'<body xmlns="http://www.w3.org/1999/xhtml" xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/" '
+                        f'xfa:APIVersion="Acrobat:7.0.0" xfa:spec="2.0.2" style="font-size:12.00pt;font-family:\'Helvetica\'">'
+                        f'<p><span style="text-decoration:;font-weight:normal;font-style:normal;font-family:\'Arial\'">{safe_text}</span></p>'
+                        f'</body></contents-richtext><defaultappearance>0.000000 0.000000 0.000000 rg /Helv 12.0 Tf</defaultappearance>'
+                        f'<defaultstyle>text-decoration:;font-size:12.00pt;font-family:\'Helvetica\'</defaultstyle></freetext>'
+                    )
+                    copy_dirty = dict.fromkeys(_DIRTY_FIELDS, True)
+
+                new_block = _set_start_tag_attr(new_block, "page", str(int(item.get('page', 0))))
+                new_block = _set_start_tag_attr(new_block, "date", f"D:{time.strftime('%Y%m%d%H%M%S')}+08'00'")
+                new_block = _apply_dirty_fields(new_block, item, copy_dirty, warnings, label)
                 new_annotations_to_append.append(new_block)
 
-        # 2. 刪除邏輯 (比照辦理)
-        all_freetexts = re.findall(rf'(<freetext[^>]+?name="([^"]+)"[.\s\S]*?</freetext>)', content, flags=re.IGNORECASE)
-        for full_tag, f_id in all_freetexts:
-            if f_id not in current_ids:
-                content = content.replace(full_tag, "")
+        # 2. 刪除邏輯：只刪「成功載入、且已不在前端清單」的標註；每個 ID 只刪第一個（與載入規則一致）
+        removed = set()
+
+        def _drop(m):
+            f_id = html.unescape(m.group(1))
+            if f_id in loaded_ids and f_id not in current_ids and f_id not in removed:
+                removed.add(f_id)
+                return ""
+            return m.group(0)
+
+        content = _freetext_pattern(None).sub(_drop, content)
 
         if new_annotations_to_append:
             combined_new_blocks = "\n".join(new_annotations_to_append)
@@ -387,10 +653,10 @@ def save_json_to_xfdf(json_data, original_xfdf, output_xfdf):
 
         with open(output_xfdf, 'w', encoding='utf-8') as f:
             f.write(content)
-        return True
+        return warnings
     except Exception as e:
         print(f"儲存異常: {e}")
-        return False
+        raise  # 交由 /save 回傳 HTTP 409/500 與錯誤原因，不再默默回報成功
 
 # ============================================================
 # 2. HTML 模板
@@ -427,6 +693,8 @@ HTML_TEMPLATE = r"""
             transform-origin: top left !important;
             display: block;
             width: fit-content; 
+            user-select: none;
+            -webkit-user-select: none;
         }
 
         /* 書籤項目樣式 */
@@ -452,9 +720,11 @@ HTML_TEMPLATE = r"""
             display: block; 
             background: white; 
             transform-origin: top left !important;
+            user-select: none;
+            -webkit-user-select: none;
         }
-        #layer { position: absolute; top: 0; left: 0; width:100%; height:100%; pointer-events: auto; z-index: 500; }
-        .annot-box { position: absolute; border: 2px solid red; background: rgba(255,0,0,0.1); cursor: move; pointer-events: auto; box-sizing: border-box; }
+        #layer { position: absolute; top: 0; left: 0; width:100%; height:100%; pointer-events: auto; z-index: 500; user-select: none; -webkit-user-select: none; }
+        .annot-box { position: absolute; border: 2px solid red; background: rgba(255,0,0,0.1); cursor: move; pointer-events: auto; box-sizing: border-box; user-select: none; -webkit-user-select: none; }
         .annot-box.selected { border: 2px solid #00ff00; background: rgba(0,255,0,0.15); z-index: 1000 !important; }
         .resizer { width: 8px; height: 8px; background: #00ff00; position: absolute; right: -4px; bottom: -4px; cursor: nwse-resize; z-index: 1001; display: none; border-radius: 50%; border: 1px solid white; box-shadow: 0 0 4px rgba(0,0,0,0.5); }
         .annot-box.selected .resizer { display: block; }
@@ -648,7 +918,7 @@ HTML_TEMPLATE = r"""
             <span id="p_total">/ -</span>
         </div>
         <button onclick="changePage(1)" style="width:auto">Next</button>
-        <button onclick="submitSave()" style="background:#28a745; border:none; padding: 8px 20px; width:auto; margin-left: 10px;">Save XFDF</button>
+        <button id="btn_save" onclick="submitSave()" style="background:#28a745; border:none; padding: 8px 20px; width:auto; margin-left: 10px;">Save XFDF</button>
 
         <!-- 懸浮出來的快捷鍵提示字卡 -->
         <div class="shortcut-container" style="position: relative; display: inline-block; margin-left: 10px;">
@@ -841,39 +1111,143 @@ HTML_TEMPLATE = r"""
         const pdfjsLib = window.pdfjsLib;
         pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.js';
         let pdfDoc = null, pageNum = 1, viewport = null, annots = __ANNOT_JSON__;
-        let originalTextMap = {}; 
+        // origText：載入時凍結的原始文字，永不修改；複製物件透過深拷貝沿用母體的 origText
+        annots.forEach(a => { if (typeof a.origText !== "string") a.origText = a.text || ""; });
+
+        // ===== 變更追蹤：每個標註記錄「被修改過的欄位」(dirty)，後端只寫回這些欄位 =====
+        // dirty 不會在存檔後清除：後端每次都從原始 XFDF 重新套用全部修改
+        const loadInfo = __LOAD_INFO__ || {};
+        annots.forEach(a => { if (!a.dirty || typeof a.dirty !== "object") a.dirty = {}; });
+        let unsavedChanges = false;
+        function markDirty(a, ...fields) {
+            if (!a) return;
+            if (!a.dirty || typeof a.dirty !== "object") a.dirty = {};
+            fields.forEach(f => { a.dirty[f] = true; });
+            unsavedChanges = true;
+        }
+        function isFontAnomaly(a) {
+            return !a.font || a.fontMixed === true || !a.font.toLowerCase().includes('arial');
+        }
+        // 目前畫面縮放比（螢幕 px / PDF pt），所有滑鼠/鍵盤位移換算都以此為準
+        function curScale() {
+            return (viewport && viewport.scale) ? viewport.scale : 1.5;
+        }
+        // PDF rect -> 螢幕上的 left/top/width/height
+        function rectToScreen(r) {
+            const m = viewport.transform;
+            const x1 = r[0]*m[0] + r[1]*m[2] + m[4], y1 = r[0]*m[1] + r[1]*m[3] + m[5];
+            const x2 = r[2]*m[0] + r[3]*m[2] + m[4], y2 = r[2]*m[1] + r[3]*m[3] + m[5];
+            return { left: Math.min(x1, x2), top: Math.min(y1, y2), width: Math.abs(x2 - x1), height: Math.abs(y2 - y1) };
+        }
+        // 焦點在可輸入的元件時，快捷鍵一律交給瀏覽器預設行為（複製/貼上文字）
+        function isEditableTarget(el) {
+            if (!el) return false;
+            const tag = (el.tagName || "").toUpperCase();
+            return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable === true;
+        }
+        window.addEventListener("beforeunload", e => {
+            if (!unsavedChanges) return;
+            e.preventDefault();
+            e.returnValue = "";
+            return "";
+        });
+
+        // 「Apply to All Pages」只套用這次在面板上動過的欄位（更換選取時重設）
+        const panelTouched = new Set();
+        let lastPanelSelKey = "";
+        [["inp_w", "w"], ["inp_h", "h"], ["inp_fs", "fs"], ["inp_font", "font"]].forEach(([elId, key]) => {
+            const el = document.getElementById(elId);
+            if (el) el.addEventListener("input", () => panelTouched.add(key));
+        });
+
+        if (loadInfo.fatal) {
+            const btnSave = document.getElementById("btn_save");
+            if (btnSave) { btnSave.disabled = true; btnSave.style.opacity = "0.5"; btnSave.title = "XFDF failed to load. Saving is disabled."; }
+            alert("XFDF failed to load. Saving is disabled to protect the original file:\n" + loadInfo.fatal);
+        } else if (Array.isArray(loadInfo.skipped) && loadInfo.skipped.length > 0) {
+            console.warn("Skipped annotations:", loadInfo.warnings);
+            alert(`${loadInfo.skipped.length} annotation(s) could not be parsed and were skipped (they will be kept unchanged on save):\n` +
+                  (loadInfo.warnings || []).slice(0, 10).join("\n"));
+        }
         let selectedIds = new Set(), isMarquee = false, isDragging = false, isResizing = false;
         let startX, startY, lastMouseX, lastMouseY, historyStack = [];
         let copiedAnnotsArrayBuffer = [];
+        const pasteCounts = new Map(); // 頁碼(0-based) -> 本次複製後在該頁貼上的次數
+        // 跨 session 剪貼簿：前綴 + JSON；寫入失敗時靜默退回本頁緩衝區
+        const CLIP_PREFIX = "ACRF_CLIP_V1:";
+        let localCopyAt = 0, lastPasteKey = "", pasteFallbackTimer = null;
         let rawBookmarksList = [];
 
-        pdfjsLib.getDocument({data: Uint8Array.from(atob("__PDF_B64__"), c => c.charCodeAt(0))}).promise.then(pdf => {
+        // 上次停留頁碼以 PDF 指紋區分，避免不同文件互相干擾
+        let pageStoreKey = "last_pdf_page";
+        let renderTask = null, renderSeq = 0;
+
+        pdfjsLib.getDocument({ url: "/pdf", isEvalSupported: false }).promise.then(pdf => {
             pdfDoc = pdf;
+            const fp = (pdf.fingerprints && pdf.fingerprints[0]) || "";
+            if (fp) pageStoreKey = "last_pdf_page:" + fp;
             
-            // 1. 讀取原本的頁碼設定
-            const savedPage = localStorage.getItem('last_pdf_page');
-            const startPage = savedPage ? parseInt(savedPage) : (annots.length > 0 ? (annots[0].page + 1) : 1);
+            // 1. 讀取原本的頁碼設定（超出範圍則改用預設頁）
+            const clampPage = n => (Number.isInteger(n) && n >= 1 && n <= pdf.numPages) ? n : null;
+            const defaultPage = clampPage(annots.length > 0 ? (annots[0].page + 1) : 1) || 1;
+            const startPage = clampPage(parseInt(localStorage.getItem(pageStoreKey), 10)) || defaultPage;
             renderPage(startPage); 
             initEvents();
 
             // 2. 【核心新增】：異步抓取 PDF 內建書籤目錄
             return pdfDoc.getOutline();
-        }).then(outline => {
+        }).then(async outline => {
+            rawBookmarksList = [];
+            const tree = document.getElementById("bookmark_tree");
             if (!outline || outline.length === 0) {
-                document.getElementById("bookmark_tree").innerHTML = '<div style="color: #666; text-align: center; margin-top: 10px;">此文件無內建書籤</div>';
+                if (tree) showListNotice(tree, "No bookmarks in this document");
                 return;
             }
             
-            // 3. 將巢狀的書籤樹，扁平化轉換為帶有階層標記的陣列
-            rawBookmarksList = [];
-            processOutlineNode(outline, 0);
+            // 3. 將巢狀的書籤樹，扁平化轉換為帶有階層標記的陣列（等全部頁碼解析完成）
+            await processOutlineNode(outline, 0);
             
-            // 4. 渲染書籤到畫面上
-            renderBookmarks(rawBookmarksList);
+            // 4. 渲染書籤到畫面上（目前版面沒有書籤樹面板時，只供「書籤搜尋」使用）
+            if (tree) renderBookmarks(rawBookmarksList);
         }).catch(err => {
-            console.error("讀取書籤失敗:", err);
-            document.getElementById("bookmark_tree").innerHTML = '<div style="color: #de6161; text-align: center; margin-top: 10px;">書籤載入異常</div>';
+            console.error("Failed to load PDF or bookmarks:", err);
+            if (!pdfDoc) {
+                const msgEl = document.getElementById("msg");
+                msgEl.textContent = "Failed to load PDF: " + (err && err.message ? err.message : err);
+                msgEl.style.color = "#ff4d4d";
+                return;
+            }
+            const tree = document.getElementById("bookmark_tree");
+            if (tree) showListNotice(tree, "Failed to load bookmarks", "#de6161");
         });
+
+        // 清單類面板的提示文字（一律用 textContent，不拼接 HTML）
+        function showListNotice(container, text, color) {
+            container.innerHTML = "";
+            const d = document.createElement("div");
+            d.style.color = color || "#666";
+            d.style.textAlign = "center";
+            d.style.marginTop = "10px";
+            d.textContent = text;
+            container.appendChild(d);
+        }
+        // 「頁碼標籤 + 文字」列：標註文字與書籤標題來自文件內容，必須以 textContent 呈現
+        function appendSpan(parent, text, style, className) {
+            const s = document.createElement("span");
+            if (className) s.className = className;
+            if (style) Object.assign(s.style, style);
+            s.textContent = text;
+            parent.appendChild(s);
+            return s;
+        }
+        function resolveDestPage(dest) {
+            const destPromise = typeof dest === 'string' ? pdfDoc.getDestination(dest) : Promise.resolve(dest);
+            return destPromise.then(explicitDest => {
+                if (Array.isArray(explicitDest) && explicitDest.length > 0) return pdfDoc.getPageIndex(explicitDest[0]);
+            }).then(pageIndex => {
+                if (typeof pageIndex === "number") renderPage(pageIndex + 1);
+            }).catch(e => console.warn("Failed to jump to bookmark:", e));
+        }
 
         async function processOutlineNode(nodes, level) {
             for (const node of nodes) {
@@ -892,7 +1266,7 @@ HTML_TEMPLATE = r"""
                             matchedPage = node.dest + 1;
                         }
                     } catch (e) {
-                        console.warn("解析單個書籤頁碼失敗:", e);
+                        console.warn("Failed to resolve bookmark page:", e);
                     }
                 }
 
@@ -914,10 +1288,11 @@ HTML_TEMPLATE = r"""
         // 渲染書籤清單的核心函數
         function renderBookmarks(list) {
             const container = document.getElementById("bookmark_tree");
+            if (!container) return;
             container.innerHTML = "";
             
             if (list.length === 0) {
-                container.innerHTML = '<div style="color: #666; text-align: center; margin-top: 10px;">No results found</div>';
+                showListNotice(container, "No results found");
                 return;
             }
 
@@ -926,22 +1301,16 @@ HTML_TEMPLATE = r"""
                 div.className = `bookmark-item bm-level-${Math.min(bm.level, 3)}`;
                 
                 // 【核心修改】：如果這條書籤有成功解析出頁碼，就加上 P.XX 的藍色粗體標籤，排版與下方完美統一
-                const pageBadge = bm.page ? `<span class="page-num" style="color:#3498db; font-weight:bold; margin-right:8px;">P.${bm.page}</span>` : '';
-                div.innerHTML = `${pageBadge}<span>${bm.title}</span>`;
+                if (bm.page) appendSpan(div, `P.${bm.page}`, { color: "#3498db", fontWeight: "bold", marginRight: "8px" }, "page-num");
+                appendSpan(div, bm.title || "");
                 
                 // 點擊直接快速跳頁（因為前面已經算好頁碼了，這裡跳轉可以直接沿用 bm.page，速度更快）
                 div.onclick = () => {
                     if (bm.page) {
-                        console.log(`[書籤導覽] 跳轉至 P.${bm.page}`);
                         renderPage(bm.page);
                     } else if (bm.dest) {
                         // 兜底防護：萬一前期沒解析出來，維持原本舊有的 dest 解析機制
-                        const destPromise = typeof bm.dest === 'string' ? pdfDoc.getDestination(bm.dest) : Promise.resolve(bm.dest);
-                        destPromise.then(explicitDest => {
-                            if (explicitDest) return pdfDoc.getPageIndex(explicitDest[0]);
-                        }).then(pageIndex => {
-                            renderPage(pageIndex + 1);
-                        });
+                        resolveDestPage(bm.dest);
                     }
                 };
                 container.appendChild(div);
@@ -961,12 +1330,12 @@ HTML_TEMPLATE = r"""
             const container = document.getElementById("search_results") || document.getElementById("all_search_results"); 
             
             if (!container) {
-                console.error("找不到下方的搜尋結果面板容器！");
+                console.error("Search results panel not found.");
                 return;
             }
 
             if (!cleanKw) {
-                container.innerHTML = '<div style="color: #666; text-align: center; margin-top: 10px;">No results found</div>';
+                showListNotice(container, "No results found");
                 return;
             }
             
@@ -976,11 +1345,10 @@ HTML_TEMPLATE = r"""
             // 進行陣列過濾
             const filtered = rawBookmarksList.filter(bm => bm.title && bm.title.toLowerCase().includes(cleanKw));
             
-            // 開始往最下方的面板灌入 HTML
             container.innerHTML = "";
             
             if (filtered.length === 0) {
-                container.innerHTML = '<div style="color: #666; text-align: center; margin-top: 10px;">No results found</div>';
+                showListNotice(container, "No results found");
                 return;
             }
 
@@ -994,22 +1362,16 @@ HTML_TEMPLATE = r"""
                 div.style.borderBottom = "1px solid #333";
                 
                 // 組裝藍色頁碼與書籤文字
-                const pageBadge = bm.page ? `<span style="color:#3498db; font-weight:bold; margin-right:8px;">P.${bm.page}</span>` : '<span style="color:#666; margin-right:8px;">P.0</span>';
-                div.innerHTML = `${pageBadge}<span style="color:#eee;">${bm.title}</span>`;
+                if (bm.page) appendSpan(div, `P.${bm.page}`, { color: "#3498db", fontWeight: "bold", marginRight: "8px" });
+                else appendSpan(div, "P.0", { color: "#666", marginRight: "8px" });
+                appendSpan(div, bm.title, { color: "#eee" });
                 
                 // 點擊事件：直接點擊最下方的結果跳頁
                 div.onclick = () => {
                     if (bm.page) {
-                        console.log(`[書籤導覽] 跳轉至 P.${bm.page}`);
                         renderPage(bm.page);
                     } else if (bm.dest) {
-                        // 異步解析兜底
-                        const destPromise = typeof bm.dest === 'string' ? pdfDoc.getDestination(bm.dest) : Promise.resolve(bm.dest);
-                        destPromise.then(explicitDest => {
-                            if (explicitDest) return pdfDoc.getPageIndex(explicitDest);
-                        }).then(pageIndex => {
-                            if (pageIndex !== undefined) renderPage(pageIndex + 1);
-                        });
+                        resolveDestPage(bm.dest);
                     }
                 };
                 
@@ -1027,8 +1389,7 @@ HTML_TEMPLATE = r"""
         }
 
         window.addEventListener("keydown", function(e) {
-            const activeEl = document.activeElement;
-            if (activeEl && (activeEl.id === "txt_info" || activeEl.id === "search_input" || activeEl.id === "p_input")) {
+            if (isEditableTarget(document.activeElement) || isEditableTarget(e.target)) {
                 return; 
             }
 
@@ -1039,64 +1400,166 @@ HTML_TEMPLATE = r"""
                 if (selectedIds.size > 0) {
                     e.preventDefault(); 
                     copiedAnnotsArrayBuffer = []; // 清空上一次的快取
+                    pasteCounts.clear();
                     
                     // 遍歷當前畫面上所有被框選/選中的 ID
                     selectedIds.forEach(currentId => {
                         const targetAnnot = annots.find(x => x.id === currentId);
                         if (targetAnnot) {
                             let deepCopy = JSON.parse(JSON.stringify(targetAnnot));
-                            deepCopy.sourceId = currentId; // 為每一個複製體綁定各自的母體 ID 供後端定錨
+                            deepCopy.sourceId = targetAnnot.sourceId || currentId; // 多代複製一律指向原始母體 ID 供後端定錨
                             copiedAnnotsArrayBuffer.push(deepCopy);
                         }
                     });
-                    console.log(`[批量複製成功] 已成功暫存 ${copiedAnnotsArrayBuffer.length} 個標註物件！`);
+                    console.log(`Copied ${copiedAnnotsArrayBuffer.length} annotation(s).`);
+                    localCopyAt = Date.now();
+                    exportClipboard(copiedAnnotsArrayBuffer, localCopyAt);
                 }
             }
 
             // --------------------------------------------------------
-            // 【動作二】：Ctrl + V 批量跨頁貼上（精準獨立 UUID 與座標偏移）
+            // 【動作二】：Ctrl + V 交由 document 的 paste 事件處理（不可 preventDefault，否則不會觸發 paste）
+            // 保險：50 ms 內未收到 paste 事件時退回本頁緩衝區
             // --------------------------------------------------------
             if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") {
                 if (copiedAnnotsArrayBuffer.length > 0) {
-                    e.preventDefault();
-                    if (typeof saveHistory === "function") saveHistory(); // 支援 Ctrl+Z 還原整批物件
-
-                    const newSelectedIds = new Set(); // 用來記錄新貼上物件的選取狀態
-                    
-                    // 遍歷快取矩陣，對每個物件進行獨立重構
-                    copiedAnnotsArrayBuffer.forEach(item => {
-                        let newAnnot = JSON.parse(JSON.stringify(item));
-                        const newId = generateUniqueXfdfName(); // 產生全新唯一的 UUID
-                        newAnnot.id = newId;
-                        
-                        // 強制將新物件的頁碼，對齊當前網頁正在顯示的正確頁碼 (0-based)
-                        newAnnot.page = pageNum - 1; 
-                        
-                        // 座標處理邏輯：
-                        // 如果是「在同一頁」連續貼上，整批物件集體往右下角偏移 15 像素，保持相對排版結構
-                        // 如果是「已經換頁」，則保持原汁原味的相同絕對座標，方便表格對齊
-                        if (item.page === newAnnot.page) {
-                            const offset = 15;
-                            newAnnot.rect[0] += offset;
-                            newAnnot.rect[1] += offset;
-                            newAnnot.rect[2] += offset;
-                            newAnnot.rect[3] += offset;
-                        }
-
-                        annots.push(newAnnot);     // 推進主標註資料庫
-                        newSelectedIds.add(newId); // 塞入新的選取集合中
-                    });
-
-                    // 🎯【極致體感】：自動將畫面的選取焦點切換到這整批剛貼好的新物件上
-                    selectedIds = newSelectedIds;
-
-                    // 全介面即時刷新
-                    if (typeof draw === "function") draw();
-                    if (typeof updatePropInputs === "function") updatePropInputs();
-                    if (typeof updateQCSummary === "function") updateQCSummary();
-                    
-                    console.log(`[批量貼上成功] 已成功將 ${copiedAnnotsArrayBuffer.length} 個物件部署至 P.${pageNum}`);
+                    clearTimeout(pasteFallbackTimer);
+                    pasteFallbackTimer = setTimeout(() => {
+                        pasteFallbackTimer = null;
+                        pasteAnnots(copiedAnnotsArrayBuffer, { key: "local:" + localCopyAt });
+                    }, 50);
                 }
+            }
+        });
+
+        // 背景補齊母體原始 XML 後寫入系統剪貼簿；任何失敗都靜默退回本頁複製
+        async function exportClipboard(items, copiedAt) {
+            try {
+                if (!items.length || !navigator.clipboard || !navigator.clipboard.writeText) return;
+                const need = [...new Set(items.filter(it => !it.srcXml && it.sourceId).map(it => String(it.sourceId)))].slice(0, 500);
+                let xmlMap = {};
+                if (need.length) {
+                    const res = await fetch("/clip", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ ids: need })
+                    });
+                    const data = await res.json();
+                    if (res.ok && data && data.ok && data.xml) xmlMap = data.xml;
+                }
+                if (copiedAt !== localCopyAt) return; // 期間又複製了新內容
+                const clipItems = items.map(it => Object.assign({}, it, {
+                    srcXml: it.srcXml || (it.sourceId != null ? xmlMap[String(it.sourceId)] : null) || null
+                }));
+                const payload = { v: 1, session: loadInfo.session || "", copiedAt: copiedAt, items: clipItems };
+                await navigator.clipboard.writeText(CLIP_PREFIX + JSON.stringify(payload));
+            } catch (err) {
+                console.warn("Clipboard export failed; copy is limited to this window.", err);
+            }
+        }
+
+        // 解析剪貼簿內容（不可信）；不符格式時回傳 null
+        function parseClipPayload(text) {
+            if (typeof text !== "string" || !text.startsWith(CLIP_PREFIX) || text.length > 8 * 1024 * 1024) return null;
+            try {
+                const p = JSON.parse(text.slice(CLIP_PREFIX.length));
+                if (!p || p.v !== 1 || !Array.isArray(p.items) || p.items.length === 0 || p.items.length > 500) return null;
+                for (const it of p.items) {
+                    if (!it || typeof it !== "object") return null;
+                    if (!Array.isArray(it.rect) || it.rect.length !== 4 ||
+                        !it.rect.every(n => typeof n === "number" && isFinite(n))) return null;
+                    if (typeof it.text !== "string") it.text = "";
+                    if (typeof it.origText !== "string") it.origText = it.text;
+                    if (!it.dirty || typeof it.dirty !== "object") it.dirty = {};
+                    if (typeof it.srcXml !== "string") it.srcXml = null;
+                }
+                return { session: String(p.session || ""), copiedAt: Number(p.copiedAt) || 0, items: p.items };
+            } catch (_) {
+                return null;
+            }
+        }
+
+        // 批量貼上到目前頁（獨立 UUID 與座標偏移）
+        // opts.foreign：來自其他 session，首次貼上保留原座標、同頁再貼才遞增偏移
+        // opts.key：識別同一次複製內容，換內容時重設偏移計數
+        function pasteAnnots(items, opts) {
+            opts = opts || {};
+            if (!items || items.length === 0) return;
+            const key = opts.key || "";
+            if (key !== lastPasteKey) { pasteCounts.clear(); lastPasteKey = key; }
+            if (typeof saveHistory === "function") saveHistory(); // 支援 Ctrl+Z 還原整批物件
+
+            const newSelectedIds = new Set(); // 用來記錄新貼上物件的選取狀態
+            // 同一頁重複貼上時偏移量累加 (15, 30, 45...)，避免多份複本完全疊在一起
+            const pasteRound = (pasteCounts.get(pageNum - 1) || 0) + 1;
+            pasteCounts.set(pageNum - 1, pasteRound);
+
+            items.forEach(item => {
+                let newAnnot = JSON.parse(JSON.stringify(item));
+                const newId = generateUniqueXfdfName(); // 產生全新唯一的 UUID
+                newAnnot.id = newId;
+
+                // 強制將新物件的頁碼，對齊當前網頁正在顯示的正確頁碼 (0-based)
+                newAnnot.page = pageNum - 1;
+
+                // 座標處理邏輯：
+                // 本頁複製：同一頁貼上整批往右下角偏移；換頁則保持相同絕對座標，方便表格對齊
+                // 其他 session：來源頁碼無意義，首次保留原座標，同頁再貼才遞增偏移
+                const offset = opts.foreign ? 15 * (pasteRound - 1)
+                                            : (item.page === newAnnot.page ? 15 * pasteRound : 0);
+                if (offset) {
+                    newAnnot.rect[0] += offset;
+                    newAnnot.rect[1] += offset;
+                    newAnnot.rect[2] += offset;
+                    newAnnot.rect[3] += offset;
+                }
+
+                annots.push(newAnnot);     // 推進主標註資料庫
+                markDirty(newAnnot, "rect");
+                newSelectedIds.add(newId); // 塞入新的選取集合中
+            });
+
+            // 自動將畫面的選取焦點切換到這整批剛貼好的新物件上
+            selectedIds = newSelectedIds;
+
+            // 全介面即時刷新
+            if (typeof draw === "function") draw();
+            if (typeof updatePropInputs === "function") updatePropInputs();
+            if (typeof updateQCSummary === "function") updateQCSummary();
+
+            console.log(`Pasted ${items.length} annotation(s) to P.${pageNum}${opts.foreign ? " (from another session)" : ""}.`);
+        }
+
+        document.addEventListener("paste", function(e) {
+            const text = (e.clipboardData && e.clipboardData.getData("text/plain")) || "";
+            const field = isEditableTarget(e.target) ? e.target : document.activeElement;
+
+            // 可編輯欄位：遇到標註前綴時改插純文字，否則照瀏覽器預設貼上
+            if (isEditableTarget(field)) {
+                if (!text.startsWith(CLIP_PREFIX)) return;
+                e.preventDefault();
+                const p = parseClipPayload(text);
+                const plain = p ? p.items.map(it => it.text || "").join("\n") : "";
+                if (!plain) return;
+                if (!document.execCommand || !document.execCommand("insertText", false, plain)) {
+                    if (typeof field.setRangeText === "function") {
+                        field.setRangeText(plain, field.selectionStart, field.selectionEnd, "end");
+                        field.dispatchEvent(new Event("input", { bubbles: true }));
+                    }
+                }
+                return;
+            }
+
+            if (pasteFallbackTimer) { clearTimeout(pasteFallbackTimer); pasteFallbackTimer = null; }
+            const p = parseClipPayload(text);
+            if (p && p.copiedAt > localCopyAt) {
+                // 剪貼簿內容比本頁複製新：以剪貼簿為準
+                e.preventDefault();
+                const foreign = p.session !== (loadInfo.session || "");
+                pasteAnnots(p.items, { foreign: foreign, key: "clip:" + p.session + ":" + p.copiedAt });
+            } else if (copiedAnnotsArrayBuffer.length > 0) {
+                e.preventDefault();
+                pasteAnnots(copiedAnnotsArrayBuffer, { key: "local:" + localCopyAt });
             }
         });
 
@@ -1107,8 +1570,8 @@ HTML_TEMPLATE = r"""
 
         function undo() {
             if (historyStack.length > 0) {
-                annots = historyStack.pop(); draw();
-                document.getElementById("msg").textContent = "已還原";
+                annots = historyStack.pop(); unsavedChanges = true; draw();
+                document.getElementById("msg").textContent = "Undone";
                 setTimeout(() => document.getElementById("msg").textContent = "Ready", 1000);
             }
         }
@@ -1126,37 +1589,53 @@ HTML_TEMPLATE = r"""
 
         function renderPage(num) {
             // 確保頁碼在有效範圍內
-            if (num < 1 || (pdfDoc && num > pdfDoc.numPages)) return;
+            if (!pdfDoc || num < 1 || num > pdfDoc.numPages) return;
+
+            // 快速翻頁時取消上一個尚未完成的渲染，只讓最後一次請求生效
+            const seq = ++renderSeq;
+            if (renderTask) {
+                try { renderTask.cancel(); } catch (err) { /* 已完成的任務無需取消 */ }
+                renderTask = null;
+            }
 
             pdfDoc.getPage(num).then(page => {
+                if (seq !== renderSeq) return;
                 // 1. 重新定義 viewport
-                viewport = page.getViewport({ scale: 1.5 });
+                const vp = page.getViewport({ scale: 1.5 });
                 const canvas = document.getElementById("c");
                 const ctx = canvas.getContext("2d");
                 
                 // 2. 設定畫布尺寸
-                canvas.width = viewport.width;
-                canvas.height = viewport.height;
+                canvas.width = vp.width;
+                canvas.height = vp.height;
 
                 // 3. 執行渲染 
                 // 加入 intent: 'print' 強制渲染所有底圖內容與圖層 (OCG)
                 // 這樣 AE, FA, CO 等彩色區塊即使在隱藏狀態也會被畫出來
                 const renderContext = {
                     canvasContext: ctx,
-                    viewport: viewport,
+                    viewport: vp,
                     annotationMode: 2,
                     intent: 'print' 
                 };
 
-                page.render(renderContext).promise.then(() => {
+                const task = page.render(renderContext);
+                renderTask = task;
+                task.promise.then(() => {
+                    if (seq !== renderSeq) return;
+                    renderTask = null;
+                    viewport = vp;
                     pageNum = num;
                     document.getElementById("p_input").value = num;
                     document.getElementById("p_total").textContent = " / " + pdfDoc.numPages; 
 
                     // 4. 成功後存入 localStorage，下次刷新就會回到這一頁
-                    localStorage.setItem('last_pdf_page', num);
+                    localStorage.setItem(pageStoreKey, num);
                     
                     draw();
+                }).catch(err => {
+                    if (err && err.name === "RenderingCancelledException") return;
+                    console.error("Page render failed:", err);
                 });
             });
         }
@@ -1171,10 +1650,6 @@ HTML_TEMPLATE = r"""
                 const a = annots.find(x => x.id === id);
                 
                 if (a) {
-                    // 代表這是使用者「這一次點進來」準備改字的第一發，立刻把最原始的字鎖死！
-                    if (!(id in originalTextMap)) {
-                        originalTextMap[id] = a.text || "";
-                    }
                     // 第一次打字時存入歷史紀錄，方便 Ctrl+Z 一鍵還原整段字
                     if (!isTypingHistorySaved) {
                         saveHistory();
@@ -1183,6 +1658,7 @@ HTML_TEMPLATE = r"""
                     
                     // 更新記憶體資料
                     a.text = newText;
+                    markDirty(a, "text");
                     
                     // 即時重新渲染畫面，讓畫布上的文字同步改變
                     draw();
@@ -1204,7 +1680,8 @@ HTML_TEMPLATE = r"""
                 const a = annots.find(x => x.id === id);
                 if (a) {
                     a.font = newFont;
-                    
+                    a.fontMixed = false;
+                    markDirty(a, "font");
                     // MSG 2.0 規範即時視覺反饋
                     const fontI = document.getElementById("inp_font");
                     if (newFont.toLowerCase().includes("arial")) {
@@ -1230,7 +1707,7 @@ HTML_TEMPLATE = r"""
                 }
             }
 
-            const fontAnomalies = annots.filter(a => !a.font || !a.font.toLowerCase().includes('arial'));
+            const fontAnomalies = annots.filter(isFontAnomaly);
 
             // 更新介面
             const overlapNum = document.getElementById("count_overlap");
@@ -1248,7 +1725,7 @@ HTML_TEMPLATE = r"""
             let results = [];
 
             if (type === 'font') {
-                results = annots.filter(a => !a.font || !a.font.toLowerCase().includes('arial'));
+                results = annots.filter(isFontAnomaly);
                 document.getElementById("msg").textContent = "Filtered: Font Mismatches";
             } 
             else if (type === 'overlap') {
@@ -1272,7 +1749,8 @@ HTML_TEMPLATE = r"""
             results.forEach(a => {
                 const item = document.createElement("div");
                 item.className = "search-item";
-                item.innerHTML = `<span class="page-num" style="color:#ffc107">P.${a.page + 1}</span> <span>${a.text || "(無文字)"}</span>`;
+                appendSpan(item, `P.${a.page + 1}`, { color: "#ffc107", marginRight: "4px" }, "page-num");
+                appendSpan(item, a.text || "(No text)");
                 item.onclick = () => { 
                     renderPage(a.page + 1); 
                     selectedIds.clear(); 
@@ -1297,7 +1775,7 @@ HTML_TEMPLATE = r"""
             const results = annots.filter(a => a.text && a.text.includes(term));
 
             if (results.length === 0) {
-                container.innerHTML = `<div style="color: #666; text-align: center; margin-top: 20px;">未找到匹配項</div>`;
+                showListNotice(container, "No matches found");
                 return;
             }
 
@@ -1305,7 +1783,8 @@ HTML_TEMPLATE = r"""
                 const item = document.createElement("div");
                 item.className = "search-item";
                 // 顯示頁碼 (a.page 是 0-based) 與文字預覽
-                item.innerHTML = `<span class="page-num">P.${a.page + 1}</span> <span>${a.text.substring(0, 20)}</span>`;
+                appendSpan(item, `P.${a.page + 1}`, { marginRight: "4px" }, "page-num");
+                appendSpan(item, a.text.substring(0, 20));
                 
                 // 點擊功能：跳轉頁面並選中
                 item.onclick = () => {
@@ -1355,9 +1834,10 @@ HTML_TEMPLATE = r"""
                     
                     // 1. 切換 Boolean 狀態
                     a.isBold = !a.isBold; 
+                    markDirty(a, "isBold");
                     
                     // 2. 顯示訊息提示
-                    document.getElementById("msg").textContent = a.isBold ? "已設定為粗體" : "已取消粗體";
+                    document.getElementById("msg").textContent = a.isBold ? "Bold on" : "Bold off";
                     document.getElementById("msg").style.color = "#0f0";
                     
                     // 3. 重新繪製畫布（文字的 fontWeight 會依據 a.isBold 即時改變）
@@ -1384,9 +1864,10 @@ HTML_TEMPLATE = r"""
                         a.borderStyle = "dash";
                         a.isDash = true;
                     }
+                    markDirty(a, "isDash");
                     
                     // 2. 顯示訊息提示
-                    document.getElementById("msg").textContent = (a.borderStyle === "dash") ? "已設定為虛線" : "已取消虛線";
+                    document.getElementById("msg").textContent = (a.borderStyle === "dash") ? "Dashed border on" : "Dashed border off";
                     document.getElementById("msg").style.color = "#0f0";
                     
                     // 3. 重新繪製畫布（現在 borderStyle 徹底變更，畫布與右側按鈕顏色就會立刻跟著變！）
@@ -1396,10 +1877,11 @@ HTML_TEMPLATE = r"""
         }
 
 
+        let lastDrawMsg = null;
         function draw() {
+            if (!viewport) return;
             const layer = document.getElementById("layer"); 
             layer.innerHTML = "";
-            const m = viewport.transform;
             const pageAnnots = annots.filter(a => a.page === (pageNum - 1));
             
             // 偵測重疊的 ID 集合
@@ -1414,19 +1896,17 @@ HTML_TEMPLATE = r"""
             }
             
             pageAnnots.forEach(a => {
-                const r = a.rect;
-                const x1 = r[0]*m[0] + r[1]*m[2] + m[4], y1 = r[0]*m[1] + r[1]*m[3] + m[5];
-                const x2 = r[2]*m[0] + r[3]*m[2] + m[4], y2 = r[2]*m[1] + r[3]*m[3] + m[5];
+                const sr = rectToScreen(a.rect);
                 
                 const div = document.createElement("div");
                 let className = "annot-box" + (selectedIds.has(a.id) ? " selected" : "");
                 if (overlappingIds.has(a.id)) className += " overlap-warning";
                 div.className = className;
                 
-                div.style.left = Math.min(x1, x2) + "px"; 
-                div.style.top = Math.min(y1, y2) + "px";
-                div.style.width = Math.abs(x2 - x1) + "px"; 
-                div.style.height = Math.abs(y2 - y1) + "px";
+                div.style.left = sr.left + "px"; 
+                div.style.top = sr.top + "px";
+                div.style.width = sr.width + "px"; 
+                div.style.height = sr.height + "px";
                 div.dataset.id = a.id;
 
                 // ============================================================
@@ -1446,7 +1926,7 @@ HTML_TEMPLATE = r"""
                 
                 // 前端 draw() 函數內部的文字產生片段
                 const isBold = a.isBold ? "bold" : "normal";
-                const currentScale = (typeof viewport !== 'undefined' && viewport.scale) ? viewport.scale : 1.5;
+                const currentScale = curScale();
                 
                 const textSpan = document.createElement("span");
                 textSpan.textContent = a.text || "";
@@ -1497,15 +1977,17 @@ HTML_TEMPLATE = r"""
                 layer.appendChild(div);
             });
             
-            // 更新狀態列警告
+            // 更新狀態列警告：只在「重疊狀態改變」或狀態列仍顯示 draw 自己上次寫的內容時才覆蓋，
+            // 避免把「對齊完成」「儲存成功」等操作訊息立刻洗掉
             const msgEl = document.getElementById("msg");
-            if (overlappingIds.size > 0) {
-                msgEl.textContent = ` Warning: ${overlappingIds.size} objects are significantly overlapping`;
-                msgEl.style.color = "#ffc107";
-            } else {
-                msgEl.textContent = "Ready";
-                msgEl.style.color = "#0f0";
+            const drawMsg = overlappingIds.size > 0
+                ? ` Warning: ${overlappingIds.size} objects are significantly overlapping`
+                : "Ready";
+            if (msgEl.textContent === lastDrawMsg || drawMsg !== lastDrawMsg) {
+                msgEl.textContent = drawMsg;
+                msgEl.style.color = overlappingIds.size > 0 ? "#ffc107" : "#0f0";
             }
+            lastDrawMsg = drawMsg;
             updatePropInputs();
             updateQCSummary();
         }
@@ -1537,118 +2019,79 @@ HTML_TEMPLATE = r"""
         }
 
         function applyGlobalUpdate() {
-                const targetText = document.getElementById("batch_filter_text").value.trim();
-                if (!targetText) {
-                    alert("請輸入要匹配的目標文字、*ALL* 關鍵字 或 *#HEX into NEW_COLOR* 指令");
+            const targetText = document.getElementById("batch_filter_text").value.trim();
+            if (!targetText) {
+                alert("Enter the text to match, *ALL*, or a '#HEX into NEW_COLOR' command.");
+                return;
+            }
+
+            const nw = parseFloat(document.getElementById("inp_w").value);
+            const nh = parseFloat(document.getElementById("inp_h").value);
+            const nfs = parseFloat(document.getElementById("inp_fs").value);
+            const fontI = document.getElementById("inp_font");
+            const colorEl = document.getElementById("inp_color");
+            const nfont = fontI ? fontI.value.trim() : "";
+            let ncolor = (colorEl && colorEl.dataset.chosenColor) ? colorEl.dataset.chosenColor : "";
+
+            // 解析動態換色指令：格式如 "#FFFF00 into NEW_COLOR"
+            let isColorReplaceMode = false;
+            let srcColorToReplace = "";
+            if (targetText.toLowerCase().includes(" into new_color")) {
+                isColorReplaceMode = true;
+                srcColorToReplace = targetText.split(/ into /i)[0].trim().toUpperCase();
+                if (srcColorToReplace && !srcColorToReplace.startsWith("#")) {
+                    srcColorToReplace = "#" + srcColorToReplace;
+                }
+                if (!ncolor && colorEl) ncolor = (colorEl.value || "").toUpperCase();
+                if (!ncolor || ncolor === "#FFFFFF" || ncolor === srcColorToReplace) {
+                    alert("To replace a color, first choose a standard color from the Color menu above.");
                     return;
                 }
-
-                // 取得當前面板上的設定值 (與 applyBatchProps 邏輯一致)
-                const nw = parseFloat(document.getElementById("inp_w").value);
-                const nh = parseFloat(document.getElementById("inp_h").value);
-                const nfs = parseFloat(document.getElementById("inp_fs").value);
-                const fontI = document.getElementById("inp_font");
-                const colorEl = document.getElementById("inp_color");
-
-                const nfont = fontI ? fontI.value.trim() : "";
-                
-                // 【優化防呆】：優先拿暫存顏色，若沒有則直接拿下拉選單當前的 value
-                let ncolor = (colorEl && colorEl.dataset.chosenColor) ? colorEl.dataset.chosenColor : "";
-                if (!ncolor && colorEl) {
-                    ncolor = colorEl.value;
-                }
-
-                // ============================================================
-                // 💡【解析動態換色指令】：格式如 "#FFFF00 into NEW_COLOR"
-                // ============================================================
-                let isColorReplaceMode = false;
-                let srcColorToReplace = "";
-
-                if (targetText.toLowerCase().includes(" into new_color")) {
-                    isColorReplaceMode = true;
-                    // 提取 " into " 前面的怪顏色字串，並轉成大寫
-                    srcColorToReplace = targetText.split(/ into /i)[0].trim().toUpperCase();
-                    // 防呆機制：如果使用者忘記輸入 # 號，自動幫他補上
-                    if (srcColorToReplace && !srcColorToReplace.startsWith("#")) {
-                        srcColorToReplace = "#" + srcColorToReplace;
-                    }
-                    
-                    // 強制檢查：動態換色模式下，面板（或下拉選單）必須要有一個選好的新顏色
-                    if (!ncolor || ncolor === "#FFFFFF") {
-                        alert("使用動態換色指令時，請先在上方『註解顏色』選單中選擇一個標準新顏色！");
-                        return;
-                    }
-                } else {
-                    // 原本的防錯檢查：如果不是換色模式，只要面板上有填寫「任何一個」屬性，就放行一鍵套用
-                    if (isNaN(nw) && isNaN(nh) && isNaN(nfs) && !nfont && !ncolor) {
-                        alert("請至少在上方屬性欄輸入或選擇一個要修改的值 (寬、高、字體、樣式或顏色)");
-                        return;
-                    }
-                }
-
-                saveHistory();
-                let count = 0;
-
-                // 遍歷所有頁面的標註
-                annots.forEach(a => {
-                    // ============================================================
-                    // 💡【核心創新擴充】：三合一匹配邏輯
-                    // 1. 顏色匹配模式：如果符合舊顏色，直接判定命中
-                    // 2. *ALL* 關鍵字 $\rightarrow$ 100% 無條件命中全文件所有標註！
-                    // 3. 精準文字匹配 $\rightarrow$ 走你原本寫好的精準文字匹配
-                    // ============================================================
-                    let isMatch = false;
-                    
-                    if (isColorReplaceMode) {
-                        isMatch = (a.color && a.color.toUpperCase() === srcColorToReplace);
-                    } else {
-                        isMatch = (targetText === "*ALL*") || (a.text && a.text.trim() === targetText);
-                    }
-
-                    if (isMatch) {
-                        // 修改寬度 (動態換色模式下，如果使用者有填寬高也會順便改，極具彈性)
-                        if (!isNaN(nw)) {
-                            a.rect[2] = a.rect[0] + nw;
-                        }
-                        // 修改高度
-                        if (!isNaN(nh)) {
-                            a.rect[3] = a.rect[1] + nh;
-                        }
-                        // 修改字體大小
-                        if (!isNaN(nfs)) {
-                            a.fontSize = nfs;
-                        }
-                        // 批量修改字體樣式
-                        if (nfont) {
-                            a.font = nfont;
-                        }
-                        // 批量修改註解顏色
-                        // 在動態換色模式下，這裡會直接套用你在上方獲取的選單新顏色 `ncolor`
-                        if (ncolor) {
-                            a.color = ncolor;
-                        }
-                        count++;
-                    }
-                });
-
-                if (count > 0) {
-                    draw(); // 重新渲染當前頁面
-                    
-                    if (isColorReplaceMode) {
-                        document.getElementById("msg").textContent = `顏色清洗完成：共更新 ${count} 處舊顏色`;
-                    } else {
-                        document.getElementById("msg").textContent = `批量修改完成：共更新 ${count} 處`;
-                    }
-                    document.getElementById("msg").style.color = "#0f0";
-                    
-                    // ============================================================
-                    // 一鍵套用完成後，隨手清除選單的換色暫存，防止下一次干擾
-                    // ============================================================
-                    if (colorEl) delete colorEl.dataset.chosenColor;
-                } else {
-                    alert("未找到符合條件的標註內容或顏色");
-                }
             }
+
+            // 只套用「這次」在面板上修改過的欄位（顏色：有選新顏色或換色模式時才套用）
+            const changes = [];
+            if (panelTouched.has("w") && !isNaN(nw)) changes.push({ key: "w", label: `Width = ${nw}` });
+            if (panelTouched.has("h") && !isNaN(nh)) changes.push({ key: "h", label: `Height = ${nh}` });
+            if (panelTouched.has("fs") && !isNaN(nfs)) changes.push({ key: "fs", label: `Font Size = ${nfs}` });
+            if (panelTouched.has("font") && nfont) changes.push({ key: "font", label: `Font = ${nfont}` });
+            if (ncolor) changes.push({ key: "color", label: `Color = ${ncolor}` });
+            if (changes.length === 0) {
+                alert("Change at least one property above (Width, Height, Font Size, Font, or Color). Only the properties you changed will be applied.");
+                return;
+            }
+
+            const matched = annots.filter(a => isColorReplaceMode
+                ? (a.color && a.color.toUpperCase() === srcColorToReplace)
+                : (targetText === "*ALL*" || (a.text && a.text.trim() === targetText)));
+            if (matched.length === 0) {
+                alert("No matching annotations found.");
+                return;
+            }
+            if (!confirm(`Apply the following changes to ${matched.length} annotation(s) in the document?\n\n` +
+                         changes.map(c => "• " + c.label).join("\n"))) {
+                return;
+            }
+
+            saveHistory();
+            const keys = new Set(changes.map(c => c.key));
+            matched.forEach(a => {
+                if (keys.has("w")) { a.rect[2] = a.rect[0] + nw; markDirty(a, "rect"); }
+                if (keys.has("h")) { a.rect[3] = a.rect[1] + nh; markDirty(a, "rect"); }
+                if (keys.has("fs")) { a.fontSize = nfs; markDirty(a, "fontSize"); }
+                if (keys.has("font")) { a.font = nfont; a.fontMixed = false; markDirty(a, "font"); }
+                if (keys.has("color")) { a.color = ncolor; markDirty(a, "color"); }
+            });
+
+            // 套用完成後清除這次的修改紀錄與換色暫存，防止下一次干擾
+            panelTouched.clear();
+            if (colorEl) delete colorEl.dataset.chosenColor;
+            draw();
+            document.getElementById("msg").textContent = isColorReplaceMode
+                ? `Color replaced on ${matched.length} annotation(s)`
+                : `Updated ${matched.length} annotation(s)`;
+            document.getElementById("msg").style.color = "#0f0";
+        }
 
 
         function updatePropInputs() {
@@ -1658,6 +2101,14 @@ HTML_TEMPLATE = r"""
             const fontI = document.getElementById("inp_font");
             // 【新增】：獲取你的 MSG 2.0 顏色下拉選單物件
             const colorI = document.getElementById("inp_color");
+
+            // 更換選取時重設「這次修改過的欄位」，避免把前一個物件的欄位帶進全文件批次
+            const selKey = Array.from(selectedIds).sort().join("|");
+            const selectionChanged = selKey !== lastPanelSelKey;
+            if (selectionChanged) {
+                panelTouched.clear();
+                lastPanelSelKey = selKey;
+            }
 
             if (selectedIds.size === 1) {
                 tD.readOnly = false;
@@ -1676,9 +2127,10 @@ HTML_TEMPLATE = r"""
                 if (activeEl !== x1I) x1I.value = a.rect[0].toFixed(1);
                 if (activeEl !== y1I) y1I.value = a.rect[1].toFixed(1);
 
-                const currentFont = a.font || "未定義";
+                const currentFont = a.font || "";
                 if (activeEl !== fontI) fontI.value = currentFont;
-                fontI.style.color = currentFont.toLowerCase().includes("arial") ? "#0f0" : "#ffeb3b";
+                fontI.placeholder = currentFont ? "Arial" : "Unknown";
+                fontI.style.color = isFontAnomaly(a) ? "#ffeb3b" : "#0f0";
 
                 // ============================================================
                 // 🛠️【新增：單選物件時，同步更新下拉選單的值、外殼背景與文字顏色】
@@ -1721,11 +2173,14 @@ HTML_TEMPLATE = r"""
                         // 5. 文字對比色防錯處理
                         colorI.style.color = "#000000";
 
-                        // 6. 自動把換色指令填入最下方的批量修改框
-                        if (!isStandard) {
+                        // 6. 選取非標準色物件時，把換色指令預填到最下方的批量修改框
+                        //    只在「剛更換選取」且欄位是空的或仍是上次自動填入的內容時才填，不覆蓋使用者自己輸入的條件
+                        if (!isStandard && selectionChanged) {
                             const batchInput = document.getElementById("batch_filter_text");
-                            if (batchInput) {
+                            if (batchInput && activeEl !== batchInput &&
+                                (!batchInput.value.trim() || batchInput.value === batchInput.dataset.autoFill)) {
                                 batchInput.value = `${currentHex} into NEW_COLOR`;
+                                batchInput.dataset.autoFill = batchInput.value;
                             }
                         }
                     }
@@ -1769,17 +2224,10 @@ HTML_TEMPLATE = r"""
                     btnDash.style.opacity = "1";
                 }
 
-                // ============================================================
-                // 💡【關鍵同步】：點選新物件時，隨手重置暫存，防止前一個物件的舊字干擾
-                // ============================================================
-                if (a) {
-                    a.oldText = a.text; 
-                }
-
             } else if (selectedIds.size > 1) {
                 // --- 多選模式：清空座標與尺寸欄位以防止批量誤改 ---
                 // 顯示選取數量
-                tD.value = `已選取 ${selectedIds.size} 個物件`;
+                tD.value = `${selectedIds.size} items selected`;
                 tD.readOnly = true;
                 tD.style.cursor = "not-allowed";
 
@@ -1860,9 +2308,74 @@ HTML_TEMPLATE = r"""
 
         function deleteSelected() {
             if (selectedIds.size === 0) return;
-            if (confirm(`Are you sure want to delete selected ${selectedIds.size} item(s)？`)) {
-                saveHistory(); annots = annots.filter(a => !selectedIds.has(a.id)); selectedIds.clear(); draw();
+            if (confirm(`Delete ${selectedIds.size} selected item(s)?`)) {
+                saveHistory(); annots = annots.filter(a => !selectedIds.has(a.id)); selectedIds.clear(); unsavedChanges = true; draw();
             }
+        }
+
+        // 拖曳/縮放狀態：記錄按下時的滑鼠位置、原始 rect 與畫面位置，移動時以「總位移」換算，放開後才寫歷史紀錄
+        const MIN_BOX_SIZE = 2; // PDF pt
+        let dragState = null;
+
+        function findBoxDiv(id) {
+            const layer = document.getElementById("layer");
+            return Array.from(layer.children).find(d => d.dataset && d.dataset.id === id) || null;
+        }
+
+        function beginDrag(e, ids, mode) {
+            const items = [];
+            ids.forEach(id => {
+                const a = annots.find(x => x.id === id);
+                if (!a) return;
+                const div = findBoxDiv(id);
+                items.push({
+                    a, div, rect: a.rect.slice(),
+                    left: div ? parseFloat(div.style.left) || 0 : 0,
+                    top: div ? parseFloat(div.style.top) || 0 : 0,
+                    width: div ? parseFloat(div.style.width) || 0 : 0,
+                    height: div ? parseFloat(div.style.height) || 0 : 0
+                });
+            });
+            dragState = { mode, x: e.clientX, y: e.clientY, scale: curScale(), history: JSON.stringify(annots), items };
+        }
+
+        function moveDrag(e) {
+            const sx = e.clientX - dragState.x, sy = e.clientY - dragState.y;
+            const dx = sx / dragState.scale, dy = sy / dragState.scale;
+            if (dragState.mode === "move") {
+                dragState.items.forEach(it => {
+                    const r = it.rect;
+                    it.a.rect = [r[0] + dx, r[1] - dy, r[2] + dx, r[3] - dy];
+                    if (it.div) { it.div.style.left = (it.left + sx) + "px"; it.div.style.top = (it.top + sy) + "px"; }
+                });
+            } else {
+                const it = dragState.items[0];
+                if (!it) return;
+                const r = it.rect;
+                // 右下角控制點：右邊界 rect[2] 隨 dx、底邊界 rect[1] 隨 dy（PDF y 向上），並保留最小尺寸
+                const right = Math.max(r[2] + dx, r[0] + MIN_BOX_SIZE);
+                const bottom = Math.min(r[1] - dy, r[3] - MIN_BOX_SIZE);
+                it.a.rect = [r[0], bottom, right, r[3]];
+                if (it.div) {
+                    it.div.style.width = Math.max(it.width + sx, MIN_BOX_SIZE * dragState.scale) + "px";
+                    it.div.style.height = Math.max(it.height + sy, MIN_BOX_SIZE * dragState.scale) + "px";
+                }
+            }
+        }
+
+        function endDrag() {
+            const st = dragState;
+            dragState = null;
+            if (!st) return;
+            let changed = false;
+            st.items.forEach(it => {
+                if (it.a.rect.join(",") !== it.rect.join(",")) { markDirty(it.a, "rect"); changed = true; }
+            });
+            if (changed) {
+                historyStack.push(JSON.parse(st.history));
+                if (historyStack.length > 30) historyStack.shift();
+            }
+            draw(); // 重新計算重疊警示、屬性面板與 QC 統計
         }
 
         function initEvents() {
@@ -1870,11 +2383,16 @@ HTML_TEMPLATE = r"""
             layer.onmousedown = (e) => {
                 lastMouseX = e.clientX; lastMouseY = e.clientY;
                 if (e.target.classList.contains("resizer")) {
-                    saveHistory(); isResizing = true; e.stopPropagation();
+                    const id = e.target.parentElement && e.target.parentElement.dataset.id;
+                    if (!id) return;
+                    if (!selectedIds.has(id) || selectedIds.size !== 1) { selectedIds.clear(); selectedIds.add(id); draw(); }
+                    isResizing = true; e.stopPropagation();
+                    beginDrag(e, [id], "resize");
                 } else if (e.target.classList.contains("annot-box")) {
-                    saveHistory(); isDragging = true; const id = e.target.dataset.id;
+                    isDragging = true; const id = e.target.dataset.id;
                     if (!e.ctrlKey && !selectedIds.has(id)) selectedIds.clear();
                     selectedIds.add(id); draw();
+                    beginDrag(e, Array.from(selectedIds), "move");
                 } else {
                     isMarquee = true; if (!e.ctrlKey) selectedIds.clear();
                     const rect = layer.getBoundingClientRect();
@@ -1883,26 +2401,8 @@ HTML_TEMPLATE = r"""
                 }
             };
             window.onmousemove = (e) => {
-                const dx = (e.clientX - lastMouseX) / 1.5, dy = (e.clientY - lastMouseY) / 1.5;
-                if (isResizing) {
-                    const a = annots.find(x => x.id === Array.from(selectedIds)[0]);
-                    
-                    // dx: 螢幕向右為正。a.rect[2] 是右邊界，增加它就是往右延伸。
-                    a.rect[2] += dx; 
-                    
-                    // dy: 螢幕向下為正。a.rect[1] 是底部邊界。
-                    // 在 PDF 座標中，下方數值較小，所以「往下延伸」等於「減小底部的 Y 座標」。
-                    a.rect[1] -= dy; 
-                    
-                    lastMouseX = e.clientX; 
-                    lastMouseY = e.clientY; 
-                    draw();
-                } else if (isDragging) {
-                    selectedIds.forEach(id => {
-                        const a = annots.find(x => x.id === id);
-                        a.rect[0] += dx; a.rect[2] += dx; a.rect[1] -= dy; a.rect[3] -= dy;
-                    });
-                    lastMouseX = e.clientX; lastMouseY = e.clientY; draw();
+                if ((isResizing || isDragging) && dragState) {
+                    moveDrag(e);
                 } else if (isMarquee) {
                     const rect = layer.getBoundingClientRect();
                     const curX = e.clientX - rect.left, curY = e.clientY - rect.top;
@@ -1915,14 +2415,18 @@ HTML_TEMPLATE = r"""
                     draw();
                 }
             };
-            window.onmouseup = () => { isDragging = false; isMarquee = false; isResizing = false; mq.style.display = "none"; };
+            window.onmouseup = () => {
+                const wasEditing = isDragging || isResizing;
+                isDragging = false; isMarquee = false; isResizing = false; mq.style.display = "none";
+                if (wasEditing) endDrag();
+            };
         }
 
         function handleKeyDown(e) {
             // ============================================================
-            // 💡【修改 1】：將 TEXTAREA 也納入防禦，確保打字時完全不觸發任何快捷鍵
+            // 💡【修改 1】：焦點在任何可輸入元件（INPUT/TEXTAREA/SELECT/contentEditable）時完全不觸發快捷鍵
             // ============================================================
-            if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
+            if (isEditableTarget(e.target)) return;
             
             if ((e.ctrlKey || e.metaKey) && e.key === 'z') { e.preventDefault(); undo(); return; }
             if (selectedIds.size === 0) return;
@@ -1932,7 +2436,7 @@ HTML_TEMPLATE = r"""
             // ============================================================
             if (e.key === "Delete") { deleteSelected(); return; }
             
-            const step = (e.shiftKey ? 5 : 1) / 1.5;
+            const step = (e.shiftKey ? 5 : 1) / curScale(); // 每次移動 1 (Shift: 5) 個螢幕像素
             selectedIds.forEach(id => {
                 const a = annots.find(x => x.id === id);
                 if (!a) return; // 微調：加上防錯，確保選中的 ID 依然存在
@@ -1941,6 +2445,7 @@ HTML_TEMPLATE = r"""
                 if (e.key === "ArrowRight") { a.rect[0] += step; a.rect[2] += step; }
                 if (e.key === "ArrowUp") { a.rect[1] += step; a.rect[3] += step; }
                 if (e.key === "ArrowDown") { a.rect[1] -= step; a.rect[3] -= step; }
+                if (e.key.startsWith("Arrow")) markDirty(a, "rect");
             });
             draw(); 
             if (e.key.startsWith("Arrow")) e.preventDefault();
@@ -1960,6 +2465,7 @@ HTML_TEMPLATE = r"""
             selectedIds.forEach(id => {
                 const a = annots.find(x => x.id === id);
                 if (!a) return; // 防錯機制
+                const beforeRect = a.rect.join(","), beforeFs = a.fontSize, beforeColor = a.color;
 
                 if (!isNaN(nx1)) { let w = a.rect[2]-a.rect[0]; a.rect[0]=nx1; a.rect[2]=nx1+w; }
                 if (!isNaN(ny1)) { let h = a.rect[3]-a.rect[1]; a.rect[1]=ny1; a.rect[3]=ny1+h; }
@@ -1973,6 +2479,9 @@ HTML_TEMPLATE = r"""
                 if (colorEl && colorEl.dataset.chosenColor) {
                     a.color = colorEl.dataset.chosenColor;
                 }
+                if (a.rect.join(",") !== beforeRect) markDirty(a, "rect");
+                if (a.fontSize !== beforeFs) markDirty(a, "fontSize");
+                if (a.color !== beforeColor) markDirty(a, "color");
             });
 
             // 批量寫入完成後，執行你原本寫好的核心 draw()，讓畫布上的方框一鍵集體進行變色！
@@ -1991,35 +2500,37 @@ HTML_TEMPLATE = r"""
             
             const selectedAnnots = annots.filter(a => selectedIds.has(a.id));
             
-            // 取得基準值
+            // 取得基準值（PDF 座標 y 軸向上：rect[3] 是上緣、rect[1] 是下緣）
             let base;
             if (type === 'left')   base = Math.min(...selectedAnnots.map(a => a.rect[0]));
             if (type === 'right')  base = Math.max(...selectedAnnots.map(a => a.rect[2]));
-            if (type === 'top')    base = Math.max(...selectedAnnots.map(a => a.rect[1])); // 注意 PDF 座標 y 往上
-            if (type === 'bottom') base = Math.min(...selectedAnnots.map(a => a.rect[3]));
+            if (type === 'top')    base = Math.max(...selectedAnnots.map(a => a.rect[3]));
+            if (type === 'bottom') base = Math.min(...selectedAnnots.map(a => a.rect[1]));
 
             selectedAnnots.forEach(a => {
                 const w = a.rect[2] - a.rect[0];
                 const h = a.rect[3] - a.rect[1];
+                const before = a.rect.join(",");
                 
                 if (type === 'left') {
                     a.rect[0] = base; a.rect[2] = base + w;
                 } else if (type === 'right') {
                     a.rect[2] = base; a.rect[0] = base - w;
                 } else if (type === 'top') {
-                    a.rect[1] = base; a.rect[3] = base + h;
-                } else if (type === 'bottom') {
                     a.rect[3] = base; a.rect[1] = base - h;
+                } else if (type === 'bottom') {
+                    a.rect[1] = base; a.rect[3] = base + h;
                 }
+                if (a.rect.join(",") !== before) markDirty(a, "rect");
             });
             
             draw();
-            document.getElementById("msg").textContent = `對齊完成 (${type})`;
+            document.getElementById("msg").textContent = `Aligned (${type})`;
         }
                 
         function distribute(dir) {
             if (selectedIds.size < 3) {
-                alert("請至少選取三個項目"); return;
+                alert("Select at least three items."); return;
             }
             saveHistory();
             const selectedAnnots = annots.filter(a => selectedIds.has(a.id));
@@ -2039,6 +2550,7 @@ HTML_TEMPLATE = r"""
                     a.rect[1] = currentY;
                     a.rect[3] = currentY + h;
                     currentY += h + stepGap;
+                    markDirty(a, "rect");
                 });
             } else {
                 // 水平排列 (解決你圖中的問題)
@@ -2065,6 +2577,7 @@ HTML_TEMPLATE = r"""
                     a.rect[0] = currentX;
                     a.rect[2] = currentX + w;
                     currentX += w + stepGap; // 移動到下一個框的起點
+                    markDirty(a, "rect");
                 });
             }
             draw();
@@ -2073,15 +2586,15 @@ HTML_TEMPLATE = r"""
         // --- 核心修改：儲存中的狀態顯示 ---
         function submitSave() {
             const msgEl = document.getElementById("msg");
+            if (loadInfo.fatal) {
+                alert("XFDF failed to load. Saving is disabled:\n" + loadInfo.fatal);
+                return;
+            }
             msgEl.textContent = "Saving...";
             msgEl.style.color = "#ffc107"; // 轉為黃色提示
 
-            // 橫向強制封裝，絕對不允許任何事件在中途污染新舊文字
+            // 文字比對基準一律使用載入時凍結的 origText（每次存檔後端都重新對原始 XFDF 套用）
             const finalizedAnnots = annots.map(a => {
-                // 從我們獨立的守護者暫存器裡抓出這筆物件最初的舊文字
-                // 如果 originalTextMap 裡有記錄就用它；如果沒有（代表使用者完全沒動過這筆），舊文字就等於它原本的 a.text
-                const realOldText = (a.id in originalTextMap) ? originalTextMap[a.id] : (a.text || "");
-                
                 return {
                     id: a.id,
                     page: a.page,
@@ -2093,35 +2606,51 @@ HTML_TEMPLATE = r"""
                     isDash: a.isDash,
                     color: a.color,
                     borderStyle: a.borderStyle,
-                    text: a.text || "",       // 這絕對是您最新輸入的「新文字」(如 CO (Cx))
-                    oldText: realOldText,     // 這絕對是最初凍結的「舊文字」(如 CO (Comments))
-                    sourceId: a.sourceId || null 
+                    text: a.text || "",                 // 最新文字
+                    origText: a.origText || "",         // 載入時凍結的原始文字（永不清空）
+                    dirty: a.dirty || {},               // 只有被修改過的欄位會寫回 XFDF
+                    sourceId: a.sourceId || null,
+                    srcXml: a.srcXml || null
                 };
             });
 
             // 印出前端打包後的成果，您可以按 F12 檢查 Console 到底有沒有對！
-            console.log("=== [前端打包排查] 準備送出之資料 ===", finalizedAnnots);
+            console.log("Save payload:", finalizedAnnots);
 
             fetch("/save", { 
                 method: "POST", 
                 headers: { "Content-Type": "application/json" }, // 加上 Content-Type 確保後端精準解析
                 body: JSON.stringify(finalizedAnnots) 
             })
-            .then(() => { 
+            .then(async res => {
+                let payload = null;
+                try { payload = await res.json(); } catch (e) { /* 非 JSON 回應 */ }
+                if (!res.ok || !payload || payload.ok !== true) {
+                    throw new Error((payload && payload.error) ? payload.error : `HTTP ${res.status}`);
+                }
+                return payload;
+            })
+            .then(payload => { 
+                unsavedChanges = false;
+                const warns = Array.isArray(payload.warnings) ? payload.warnings : [];
+                if (warns.length > 0) {
+                    console.warn("Save warnings:", warns);
+                    msgEl.textContent = `Saved with ${warns.length} warning(s)`;
+                    msgEl.style.color = "#ffc107";
+                    alert(`Saved with ${warns.length} warning(s); some changes were not applied:\n\n` + warns.slice(0, 15).join("\n") + (warns.length > 15 ? "\n..." : ""));
+                    return;
+                }
                 msgEl.textContent = "Saved successfully! Saved as a new file"; 
                 msgEl.style.color = "#0f0";
-
-                // 【關鍵清理】：儲存成功後，清空所有記憶體中的 oldText 狀態，為下一次編輯做準備
-                originalTextMap = {};
 
                 setTimeout(() => {
                     msgEl.textContent = "Ready";
                     msgEl.style.color = "#0f0";
                 }, 3000); // 停留 3 秒
             })
-            .catch(() => {
-                console.error("儲存失敗錯誤紀錄:", err);
-                msgEl.textContent = "Save failed";
+            .catch(err => {
+                console.error("Save failed:", err);
+                msgEl.textContent = "Save failed: " + (err && err.message ? err.message : String(err));
                 msgEl.style.color = "#f00";
             });
         }
@@ -2162,36 +2691,42 @@ if sys.stderr is None:
 
 # === UI 選擇 ===
 def launch_ui():
-    def start_server():
-        pdf_path = pdf_var.get()
-        xfdf_path = xfdf_var.get()
-        port = port_var.get()
-        if not port:
-            port = "8080"
-        
-    # 定義當網頁關閉時，GUI 要執行的回復動作
-        def reset_button():
-            print("【GUI 排查】正在執行 reset_button，準備將按鈕變回藍色...")
-            start_btn.configure(
-                text="Launch Editor", 
-                state="normal", 
-                fg_color=["#3a7ebf", "#1f538d"] # 恢復成原廠預設藍色
-            )
-            # 強制讓視窗重新整理渲染一次
-            root.update_idletasks() 
+    # 背景執行緒不可直接操作 Tk 元件：只把事件放進佇列，由主執行緒用 root.after 輪詢處理
+    ui_events = queue.Queue()
 
-        # 透過 root.after 安全地從背景執行緒叫醒主視窗更新 UI
-        def on_browser_close():
-            print("【GUI 排查】收到後端超時通知，準備排程 root.after...")
-            root.after(10, reset_button)
-        
-        import threading
-        server_thread = threading.Thread(
-            target=run_server, 
-            args=(pdf_path, xfdf_path, int(port), on_browser_close), 
-            daemon=True
+    def reset_button():
+        start_btn.configure(
+            text="Launch Editor", 
+            state="normal", 
+            fg_color=["#3a7ebf", "#1f538d"] # 恢復成原廠預設藍色
         )
-        server_thread.start()
+
+    def poll_ui_events():
+        try:
+            while True:
+                if ui_events.get_nowait() == "stopped":
+                    reset_button()
+        except queue.Empty:
+            pass
+        root.after(200, poll_ui_events)
+
+    def start_server():
+        # 在主執行緒先驗證檔案、port 並綁定 socket；失敗就顯示錯誤，按鈕維持可用
+        try:
+            server = create_server(pdf_var.get(), xfdf_var.get(), port_var.get())
+        except ValueError as e:
+            messagebox.showerror("無法啟動 aCRF Editor", str(e))
+            return
+        except OSError as e:
+            messagebox.showerror("無法啟動 aCRF Editor",
+                                 f"無法使用 Port {port_var.get().strip()}（可能已被其他程式佔用）：\n{e}")
+            return
+
+        threading.Thread(
+            target=serve_server,
+            args=(server, lambda: ui_events.put("stopped")),
+            daemon=True
+        ).start()
         
         # 啟動後讓按鈕顯示已啟動狀態
         start_btn.configure(text="Server Running...", state="disabled", fg_color="#2ecc71")
@@ -2207,7 +2742,7 @@ def launch_ui():
     # 初始化主視窗
     root = ctk.CTk()
     root.title("aCRF Editor Launcher")
-    root.geometry("520://320") # 設定適合的寬高
+    root.geometry("520x320") # 設定適合的寬高
     root.resizable(False, False)
 
     pdf_var = ctk.StringVar()
@@ -2243,99 +2778,248 @@ def launch_ui():
     start_btn = ctk.CTkButton(root, text="Launch Editor", font=ctk.CTkFont(size=15, weight="bold"), width=200, height=40, command=start_server)
     start_btn.pack(pady=(25, 20))
 
+    root.after(200, poll_ui_events)
     root.mainloop()
 
 # ============================================================
-# 3. 伺服器啟動 (鎖定 8080)
+# 3. 伺服器啟動
 # ============================================================
-def run_server(pdf_file, xfdf_file, port, on_browser_close_callback=None):
+# 只開放這幾個靜態檔，其餘路徑一律 404（不再把整個程式目錄當成網站）
+_STATIC_FILES = {"/pdf.js": "pdf.js", "/pdf.worker.js": "pdf.worker.js"}
+
+
+def _app_dirs():
+    """靜態檔 (pdf.js) 的搜尋目錄：程式 / exe 所在目錄，其次為 PyInstaller 解壓目錄"""
     if hasattr(sys, '_MEIPASS'):
-        exe_dir = os.path.dirname(sys.executable)
-    else:
-        exe_dir = os.path.dirname(os.path.abspath(__file__))
+        return [os.path.dirname(sys.executable), sys._MEIPASS]
+    return [os.path.dirname(os.path.abspath(__file__))]
 
-    os.chdir(exe_dir)
 
-    # 🚀 關鍵修正 1：改用類別屬性來共享變數，確保 do_POST 內修改的時間能被外部看見
-    class CustomHandler(http.server.SimpleHTTPRequestHandler):
-        last_heartbeat_time = time.time()  # 類別層級的變數
+def _error_log_dirs():
+    return [os.path.join(os.path.expanduser("~"), "Desktop"), _app_dirs()[0], tempfile.gettempdir()]
+
+
+def _write_error_log(text):
+    """依序嘗試 桌面 → 程式目錄 → 系統暫存目錄，回傳實際寫入的檔案路徑（全部失敗回傳 None）"""
+    for d in _error_log_dirs():
+        path = os.path.join(d, "server_error.txt")
+        try:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n{text}\n")
+            return path
+        except OSError:
+            continue
+    return None
+
+
+def _json_for_script(obj):
+    """嵌入 <script> 的 JSON：跳脫 < > &，避免資料中的 </script> 提前結束腳本"""
+    return (json.dumps(obj, ensure_ascii=True)
+            .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
+
+
+def _clean_path(p):
+    return str(p or "").strip().strip("{}").strip().strip('"')
+
+
+class _EditorServer(socketserver.TCPServer):
+    # Windows 的 SO_REUSEADDR 允許重複綁定同一個 port（會與其他程式搶連線），因此只在非 Windows 開啟
+    allow_reuse_address = (os.name != "nt")
+
+
+def create_server(pdf_file, xfdf_file, port):
+    """在呼叫端執行緒驗證輸入並綁定 port；任何問題直接拋出 ValueError / OSError。"""
+    # 統一路徑處理：GET / 與 POST /save 共用同一組正規化後的路徑
+    pdf_file = _clean_path(pdf_file)
+    xfdf_file = _clean_path(xfdf_file)
+    if not pdf_file or not os.path.isfile(pdf_file):
+        raise ValueError(f"找不到 PDF 檔案：{pdf_file or '(未選擇)'}")
+    if not xfdf_file or not os.path.isfile(xfdf_file):
+        raise ValueError(f"找不到 XFDF 檔案：{xfdf_file or '(未選擇)'}")
+    try:
+        port = int(str(port).strip() or "8080")
+    except ValueError:
+        raise ValueError(f"Port 必須是數字：{port}") from None
+    if not 1 <= port <= 65535:
+        raise ValueError(f"Port 必須介於 1 到 65535：{port}")
+    output_xfdf_file = os.path.splitext(xfdf_file)[0] + "_updated.xfdf"
+    app_dirs = _app_dirs()
+
+    class CustomHandler(http.server.BaseHTTPRequestHandler):
+        def _send_bytes(self, status, body, content_type):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            # 心跳每 3 秒一次，不寫入日誌；無主控台（打包成視窗程式）時 stderr 可能是 None
+            if getattr(self, "path", "").split("?", 1)[0] == "/heartbeat" or sys.stderr is None:
+                return
+            super().log_message(fmt, *args)
 
         def do_GET(self):
-            if self.path == "/":
+            path = self.path.split("?", 1)[0]
+            if path == "/":
+                # 先完整產生頁面，成功才送出 200；失敗回 500 並寫錯誤日誌
                 try:
-                    self.send_response(200)
-                    self.send_header("Content-type", "text/html; charset=utf-8")
-                    self.end_headers()
+                    load_report = {}
+                    data = parse_xfdf_to_json(xfdf_file, load_report)
+                    load_report["session"] = self.server.session_token
+                    subs = {"__ANNOT_JSON__": _json_for_script(data), "__LOAD_INFO__": _json_for_script(load_report)}
+                    page = re.sub(r"__ANNOT_JSON__|__LOAD_INFO__", lambda m: subs[m.group(0)], HTML_TEMPLATE)
+                    body = page.encode("utf-8")
+                except Exception:
+                    traceback.print_exc()
+                    log_path = _write_error_log(traceback.format_exc())
+                    msg = "頁面產生失敗" + (f"，詳見 {log_path}" if log_path else "")
+                    self._send_bytes(500, msg.encode("utf-8"), "text/plain; charset=utf-8")
+                    return
+                self.server.last_heartbeat = time.time()  # 網頁載入成功，重置心跳計時
+                self._send_bytes(200, body, "text/html; charset=utf-8")
+                return
+            if path == "/pdf":
+                # PDF 以二進位直接傳送，不再 Base64 嵌入 HTML（大檔案不至於吃光記憶體）
+                try:
+                    with open(pdf_file, "rb") as f:
+                        pdf_bytes = f.read()
+                except OSError:
+                    traceback.print_exc()
+                    self.send_error(404, "PDF not readable")
+                    return
+                self._send_bytes(200, pdf_bytes, "application/pdf")
+                return
+            if path in _STATIC_FILES:
+                for d in app_dirs:
+                    fp = os.path.join(d, _STATIC_FILES[path])
+                    if os.path.isfile(fp):
+                        with open(fp, "rb") as f:
+                            self._send_bytes(200, f.read(), "application/javascript; charset=utf-8")
+                        return
+            self.send_error(404, "Not found")
 
-                    target_pdf = pdf_file.strip("{}")
-                    target_xfdf = xfdf_file.strip("{}")
-
-                    with open(target_pdf, "rb") as f:
-                        pdf_b64 = base64.b64encode(f.read()).decode()
-
-                    data = parse_xfdf_to_json(target_xfdf)
-                    html = HTML_TEMPLATE.replace("__PDF_B64__", pdf_b64) \
-                                        .replace("__ANNOT_JSON__", json.dumps(data))
-
-                    self.wfile.write(html.encode('utf-8'))
-                    
-                    # 網頁載入成功，初始化時間
-                    CustomHandler.last_heartbeat_time = time.time()
-                except Exception as e:
-                    import traceback
-                    desktop = os.path.join(os.path.expanduser("~"), "Desktop")
-                    with open(os.path.join(desktop, "server_error.txt"), "a", encoding="utf-8") as err_f:
-                        err_f.write(f"--- Error ---\n")
-                        traceback.print_exc(file=err_f)
-            else:
-                super().do_GET()
+        def _send_json(self, status, payload):
+            # 統一回傳格式：成功 {"ok": true, ...}；失敗 {"ok": false, "error": "原因"}
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(status, body, "application/json; charset=utf-8")
 
         def do_POST(self):
-            # 🚀 關鍵修正 2：精準更新類別變數
-            if self.path == "/heartbeat":
-                CustomHandler.last_heartbeat_time = time.time()  # 確實刷新全域時間
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(b'{"status":"ok"}')
+            path = self.path.split("?", 1)[0]
+
+            if path == "/heartbeat":
+                self.server.last_heartbeat = time.time()
+                self._send_bytes(200, b'{"status":"ok"}', "application/json")
                 return
 
-            if self.path == "/save":
-                length = int(self.headers['Content-Length'])
-                data = json.loads(self.rfile.read(length))
-                output_file = os.path.splitext(xfdf_file)[0] + "_updated.xfdf"
-                save_json_to_xfdf(data, xfdf_file, output_file)
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(b"ok")
+            if path == "/save":
+                try:
+                    length = int(self.headers.get('Content-Length'))
+                except (TypeError, ValueError):
+                    self._send_json(400, {"ok": False, "error": "Missing or invalid Content-Length"})
+                    return
+                if length <= 0:
+                    self._send_json(400, {"ok": False, "error": "Empty request body"})
+                    return
+                try:
+                    data = json.loads(self.rfile.read(length).decode("utf-8"))
+                except ValueError as e:
+                    self._send_json(400, {"ok": False, "error": f"Invalid JSON: {e}"})
+                    return
+                if not isinstance(data, list):
+                    self._send_json(400, {"ok": False, "error": "Payload must be a JSON array of annotations"})
+                    return
 
-    socketserver.TCPServer.allow_reuse_address = True
-    server = socketserver.TCPServer(("127.0.0.1", port), CustomHandler)
+                try:
+                    warnings = save_json_to_xfdf(data, xfdf_file, output_xfdf_file)
+                except SaveRefused as e:
+                    self._send_json(409, {"ok": False, "error": f"拒絕存檔：{e}"})
+                    return
+                except Exception as e:
+                    traceback.print_exc()
+                    self._send_json(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
+                    return
 
-    # 背景生命週期檢查執行緒
+                self._send_json(200, {"ok": True, "output": output_xfdf_file, "warnings": warnings})
+                return
+
+            if path == "/clip":
+                # 跨 session 複製：依 ID 回傳原始 XFDF 中未修改的 <freetext> 區塊
+                try:
+                    length = int(self.headers.get('Content-Length'))
+                except (TypeError, ValueError):
+                    self._send_json(400, {"ok": False, "error": "Missing or invalid Content-Length"})
+                    return
+                if length <= 0:
+                    self._send_json(400, {"ok": False, "error": "Empty request body"})
+                    return
+                try:
+                    req = json.loads(self.rfile.read(length).decode("utf-8"))
+                except ValueError as e:
+                    self._send_json(400, {"ok": False, "error": f"Invalid JSON: {e}"})
+                    return
+                ids = req.get("ids") if isinstance(req, dict) else None
+                if not isinstance(ids, list) or len(ids) > 500:
+                    self._send_json(400, {"ok": False, "error": "ids must be a list of at most 500 items"})
+                    return
+                try:
+                    with open(xfdf_file, 'r', encoding='utf-8') as f:
+                        content = f.read()
+                    xml_map = {}
+                    for cid in ids:
+                        if not isinstance(cid, str) or not cid or cid in xml_map:
+                            continue
+                        m = _freetext_pattern(cid, allow_self_closing=False).search(content)
+                        if m:
+                            xml_map[cid] = m.group(0)
+                except Exception as e:
+                    traceback.print_exc()
+                    self._send_json(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
+                    return
+                self._send_json(200, {"ok": True, "xml": xml_map})
+                return
+
+            self._send_json(404, {"ok": False, "error": f"Unknown path: {path}"})
+
+    server = _EditorServer(("127.0.0.1", port), CustomHandler)
+    server.last_heartbeat = time.time()
+    server.session_token = secrets.token_hex(8)
+    server.editor_url = f"http://127.0.0.1:{port}"
+    return server
+
+
+def serve_server(server, on_stopped=None, open_browser=True, heartbeat_timeout=30, startup_grace=8):
+    """在目前執行緒執行伺服器，直到瀏覽器心跳逾時；結束時一定釋放 socket 並呼叫 on_stopped。"""
+    stop_event = threading.Event()
+
+    # 背景生命週期檢查執行緒：給網頁啟動緩衝後，超過 heartbeat_timeout 秒沒有心跳就關閉伺服器
     def check_browser_lifecycle():
-        # 給網頁 8 秒的啟動緩衝
-        time.sleep(8)
-        while True:
-            time.sleep(2)
-            # 🚀 關鍵修正 3：對齊讀取 CustomHandler 的時間
-            elapsed = time.time() - CustomHandler.last_heartbeat_time
-            if elapsed > 7:
+        if stop_event.wait(startup_grace):
+            return
+        while not stop_event.wait(2):
+            elapsed = time.time() - server.last_heartbeat
+            if elapsed > heartbeat_timeout:
                 print(f"【啟動器通知】已超過 {elapsed:.1f} 秒未收到心跳，正在關閉伺服器...")
-                if on_browser_close_callback:
-                    on_browser_close_callback()
-                
-                # 執行安全關機
-                threading.Thread(target=server.shutdown).start()
-                break
+                server.shutdown()
+                return
 
     threading.Thread(target=check_browser_lifecycle, daemon=True).start()
+    if open_browser:
+        threading.Thread(target=webbrowser.open, args=(server.editor_url,), daemon=True).start()
 
-    threading.Thread(
-        target=lambda: webbrowser.open(f"http://127.0.0.1:{port}")
-    ).start()
+    try:
+        server.serve_forever()
+    finally:
+        stop_event.set()
+        server.server_close()
+        if on_stopped:
+            on_stopped()
 
-    server.serve_forever()
+
+def run_server(pdf_file, xfdf_file, port, on_browser_close_callback=None):
+    server = create_server(pdf_file, xfdf_file, port)
+    serve_server(server, on_browser_close_callback)
 
 if __name__ == "__main__":
     launch_ui()
