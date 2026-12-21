@@ -533,7 +533,7 @@ def save_json_to_xfdf(json_data, original_xfdf, output_xfdf):
             raise SaveRefused(report["fatal"])
         with open(original_xfdf, 'r', encoding='utf-8') as f:
             content = f.read()
-        # 保留未修改的原始內容：複製物件一律以原始母體為範本，確保 origText 比對得到
+        # 保留未修改的原始內容：複製物件一律以原始母體為範範本，確保 origText 比對得到
         original_content = content
         warnings = []
 
@@ -864,7 +864,8 @@ HTML_TEMPLATE = r"""
         .qc-label { font-size: 12px; color: #bbb; }
         .qc-count { font-size: 12px; font-weight: bold; }
         #count_overlap { color: #ffc107; } /* 黃橙色表示警告 */
-        #count_font { color: #ffc107; }    /* 紅色表示規範錯誤 */
+        #count_font { color: #ffc107; }
+        #count_color { color: #ffc107; }
 
         /* ============================================================ */
         /* 🚀 快捷鍵問號按鈕與懸浮字卡核心樣式（修復排版防護） */
@@ -967,8 +968,12 @@ HTML_TEMPLATE = r"""
                     <span class="qc-count" id="count_overlap">0</span> <!-- 確保 ID 在這個 span 上 -->
                 </div>
                 <div onclick="filterAnomalies('font')" class="qc-item">
-                    <span class="qc-label">Font Mismatches:</span> 
+                    <span class="qc-label">Font Mismatches:</span>
                     <span class="qc-count" id="count_font">0</span>
+                </div>
+                <div onclick="filterAnomalies('color')" class="qc-item">
+                    <span class="qc-label">Color Mismatches:</span>
+                    <span class="qc-count" id="count_color">0</span>
                 </div>
             </div>
             <div id="search_results" style="flex: 1; overflow-y: auto; font-size: 12px; color: #ccc;">
@@ -1061,9 +1066,9 @@ HTML_TEMPLATE = r"""
                     <select id="inp_color" onchange="handleColorChange(this.value)" 
                             style="width: 100%; background: #333; color: #fff; padding: 6px 30px 6px 6px; border: 1px solid #555; border-radius: 4px; box-sizing: border-box; font-weight: bold; transition: background-color 0.2s; -webkit-appearance: none; -moz-appearance: none; appearance: none; cursor: pointer;">
                         <option value="#BFFFFF" style="background-color: #BFFFFF; color: #000;">Light Blue (Domain 1)</option>
-                        <option value="#FFFFAA" style="background-color: #FFFFAA; color: #000;">Light Yellow (Domain 2)</option>
+                        <option value="#FFFF96" style="background-color: #FFFF96; color: #000;">Light Yellow (Domain 2)</option>
                         <option value="#96FF96" style="background-color: #96FF96; color: #000;">Light Green (Domain 3)</option>
-                        <option value="#FFBE96" style="background-color: #FFBE96; color: #000;">Light Orange (Domain 4)</option>
+                        <option value="#FFBE9B" style="background-color: #FFBE9B; color: #000;">Light Orange (Domain 4)</option>
                         <option value="#1CBBEB" style="background-color: #1CBBEB; color: #fff;">Bright Blue (Domain 5)</option>
                         <option value="#CA7EEF" style="background-color: #CA7EEF; color: #fff;">Light Purple (Domain 6)</option>
                     </select>
@@ -1127,6 +1132,32 @@ HTML_TEMPLATE = r"""
         }
         function isFontAnomaly(a) {
             return !a.font || a.fontMixed === true || !a.font.toLowerCase().includes('arial');
+        }
+        function normalizeAnnotationColor(value) {
+            if (typeof value !== "string") return "";
+            let color = value.trim().toUpperCase();
+            if (!color) return "";
+            if (!color.startsWith("#")) color = "#" + color;
+            if (/^#[0-9A-F]{3}$/.test(color)) {
+                color = "#" + color[1] + color[1] + color[2] + color[2] + color[3] + color[3];
+            }
+            return /^#[0-9A-F]{6}$/.test(color) ? color : "";
+        }
+        function getStandardAnnotationColors() {
+            const colorSelect = document.getElementById("inp_color");
+            if (!colorSelect) return new Set();
+            const standards = new Set();
+            Array.from(colorSelect.options).forEach(option => {
+                if (option.id !== "temp_unknown_color_opt") {
+                    const normalized = normalizeAnnotationColor(option.value);
+                    if (normalized) standards.add(normalized);
+                }
+            });
+            return standards;
+        }
+        function isColorAnomaly(a) {
+            const normalized = normalizeAnnotationColor(a && a.color);
+            return !normalized || !getStandardAnnotationColors().has(normalized);
         }
         // 目前畫面縮放比（螢幕 px / PDF pt），所有滑鼠/鍵盤位移換算都以此為準
         function curScale() {
@@ -1708,13 +1739,16 @@ HTML_TEMPLATE = r"""
             }
 
             const fontAnomalies = annots.filter(isFontAnomaly);
+            const colorAnomalies = annots.filter(isColorAnomaly);
 
             // 更新介面
             const overlapNum = document.getElementById("count_overlap");
             const fontNum = document.getElementById("count_font");
+            const colorNum = document.getElementById("count_color");
             
             if (overlapNum) overlapNum.textContent = overlapIds.size;
             if (fontNum) fontNum.textContent = fontAnomalies.length;
+            if (colorNum) colorNum.textContent = colorAnomalies.length;
         }
 
 
@@ -1727,7 +1761,11 @@ HTML_TEMPLATE = r"""
             if (type === 'font') {
                 results = annots.filter(isFontAnomaly);
                 document.getElementById("msg").textContent = "Filtered: Font Mismatches";
-            } 
+            }
+            else if (type === 'color') {
+                results = annots.filter(isColorAnomaly);
+                document.getElementById("msg").textContent = "Filtered: Color Mismatches";
+            }
             else if (type === 'overlap') {
                 // --- 補上這段偵測重疊的邏輯 ---
                 const overlapIds = new Set();
@@ -1764,6 +1802,7 @@ HTML_TEMPLATE = r"""
             });
         }
 
+        // 【關鍵功能】：註解即時搜尋過濾器
         function searchAnnotations() {
             const term = document.getElementById("search_input").value.trim();
             const container = document.getElementById("search_results");
@@ -2039,10 +2078,7 @@ HTML_TEMPLATE = r"""
             if (targetText.toLowerCase().includes(" into new_color")) {
                 isColorReplaceMode = true;
                 srcColorToReplace = targetText.split(/ into /i)[0].trim().toUpperCase();
-                if (srcColorToReplace && !srcColorToReplace.startsWith("#")) {
-                    srcColorToReplace = "#" + srcColorToReplace;
-                }
-                if (!ncolor && colorEl) ncolor = (colorEl.value || "").toUpperCase();
+                if (srcColorToReplace && !ncolor && colorEl) ncolor = (colorEl.value || "").toUpperCase();
                 if (!ncolor || ncolor === "#FFFFFF" || ncolor === srcColorToReplace) {
                     alert("To replace a color, first choose a standard color from the Color menu above.");
                     return;
@@ -2149,7 +2185,7 @@ HTML_TEMPLATE = r"""
 
                         // 2. 檢查這個顏色是不是標準的 MSG 規範色
                         // 建立一個標準色號陣列 (對應你 HTML 裡的 6 個標準色 + 純白)
-                        const standardColors = ["#BFFFFF", "#FFFFAA", "#96FF96", "#FFBE96", "#1CBBEB", "#CA7EEF", "#FFFFFF"];
+                        const standardColors = ["#BFFFFF", "#FFFF96", "#96FF96", "#FFBE9B", "#1CBBEB", "#CA7EEF", "#FFFFFF"];
                         const isStandard = standardColors.includes(currentHex);
 
                         // 3. 如果不是標準色，立刻動態追加臨時選項，並強制塞入
@@ -2696,9 +2732,9 @@ def launch_ui():
 
     def reset_button():
         start_btn.configure(
-            text="Launch Editor", 
-            state="normal", 
-            fg_color=["#3a7ebf", "#1f538d"] # 恢復成原廠預設藍色
+            text="Launch Editor",
+            state="normal",
+            fg_color=["#3a7ebf", "#1f538d"]  # 恢復成原廠預設藍色
         )
 
     def poll_ui_events():
@@ -2727,22 +2763,24 @@ def launch_ui():
             args=(server, lambda: ui_events.put("stopped")),
             daemon=True
         ).start()
-        
+
         # 啟動後讓按鈕顯示已啟動狀態
         start_btn.configure(text="Server Running...", state="disabled", fg_color="#2ecc71")
 
     def choose_pdf():
         path = filedialog.askopenfilename(filetypes=[("PDF files", "*.pdf")])
-        if path: pdf_var.set(path)
+        if path:
+            pdf_var.set(path)
 
     def choose_xfdf():
         path = filedialog.askopenfilename(filetypes=[("XFDF files", "*.xfdf")])
-        if path: xfdf_var.set(path)
+        if path:
+            xfdf_var.set(path)
 
     # 初始化主視窗
     root = ctk.CTk()
     root.title("aCRF Editor Launcher")
-    root.geometry("520x320") # 設定適合的寬高
+    root.geometry("520x320")
     root.resizable(False, False)
 
     pdf_var = ctk.StringVar()
@@ -2782,14 +2820,13 @@ def launch_ui():
     root.mainloop()
 
 # ============================================================
-# 3. 伺服器啟動
+# 2. 伺服器邏輯
 # ============================================================
-# 只開放這幾個靜態檔，其餘路徑一律 404（不再把整個程式目錄當成網站）
 _STATIC_FILES = {"/pdf.js": "pdf.js", "/pdf.worker.js": "pdf.worker.js"}
 
 
 def _app_dirs():
-    """靜態檔 (pdf.js) 的搜尋目錄：程式 / exe 所在目錄，其次為 PyInstaller 解壓目錄"""
+    """靜態檔 (pdf.js) 搜尋目錄：支援原始碼 / exe 同層 / PyInstaller 內嵌資源。"""
     if hasattr(sys, '_MEIPASS'):
         return [os.path.dirname(sys.executable), sys._MEIPASS]
     return [os.path.dirname(os.path.abspath(__file__))]
@@ -2800,7 +2837,7 @@ def _error_log_dirs():
 
 
 def _write_error_log(text):
-    """依序嘗試 桌面 → 程式目錄 → 系統暫存目錄，回傳實際寫入的檔案路徑（全部失敗回傳 None）"""
+    """依序嘗試 桌面 -> 程式目錄 -> 系統暫存目錄寫入錯誤日誌；全部失敗則回傳 None。"""
     for d in _error_log_dirs():
         path = os.path.join(d, "server_error.txt")
         try:
@@ -2813,7 +2850,7 @@ def _write_error_log(text):
 
 
 def _json_for_script(obj):
-    """嵌入 <script> 的 JSON：跳脫 < > &，避免資料中的 </script> 提前結束腳本"""
+    """安全嵌入 <script> 的 JSON：跳脫 < > &，避免標註含 </script> 破壞頁面。"""
     return (json.dumps(obj, ensure_ascii=True)
             .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
 
@@ -2823,13 +2860,12 @@ def _clean_path(p):
 
 
 class _EditorServer(socketserver.TCPServer):
-    # Windows 的 SO_REUSEADDR 允許重複綁定同一個 port（會與其他程式搶連線），因此只在非 Windows 開啟
+    # Windows 上 SO_REUSEADDR 允許重複綁定同 port；僅在非 Windows 啟用
     allow_reuse_address = (os.name != "nt")
 
 
 def create_server(pdf_file, xfdf_file, port):
-    """在呼叫端執行緒驗證輸入並綁定 port；任何問題直接拋出 ValueError / OSError。"""
-    # 統一路徑處理：GET / 與 POST /save 共用同一組正規化後的路徑
+    """在主執行緒驗證檔案與 port 並綁定 socket；失敗拋出 ValueError / OSError。"""
     pdf_file = _clean_path(pdf_file)
     xfdf_file = _clean_path(xfdf_file)
     if not pdf_file or not os.path.isfile(pdf_file):
@@ -2839,9 +2875,9 @@ def create_server(pdf_file, xfdf_file, port):
     try:
         port = int(str(port).strip() or "8080")
     except ValueError:
-        raise ValueError(f"Port 必須是數字：{port}") from None
+        raise ValueError(f"Port 必須為數字：{port}") from None
     if not 1 <= port <= 65535:
-        raise ValueError(f"Port 必須介於 1 到 65535：{port}")
+        raise ValueError(f"Port 範圍必須在 1 到 65535：{port}")
     output_xfdf_file = os.path.splitext(xfdf_file)[0] + "_updated.xfdf"
     app_dirs = _app_dirs()
 
@@ -2855,7 +2891,7 @@ def create_server(pdf_file, xfdf_file, port):
             self.wfile.write(body)
 
         def log_message(self, fmt, *args):
-            # 心跳每 3 秒一次，不寫入日誌；無主控台（打包成視窗程式）時 stderr 可能是 None
+            # 心跳每 3 秒一次，不寫入日誌；無主控台 (打包成視窗程式) 時 stderr 可能是 None
             if getattr(self, "path", "").split("?", 1)[0] == "/heartbeat" or sys.stderr is None:
                 return
             super().log_message(fmt, *args)
@@ -2874,14 +2910,14 @@ def create_server(pdf_file, xfdf_file, port):
                 except Exception:
                     traceback.print_exc()
                     log_path = _write_error_log(traceback.format_exc())
-                    msg = "頁面產生失敗" + (f"，詳見 {log_path}" if log_path else "")
+                    msg = "頁面產生失敗" + (f"（詳見 {log_path}）" if log_path else "")
                     self._send_bytes(500, msg.encode("utf-8"), "text/plain; charset=utf-8")
                     return
-                self.server.last_heartbeat = time.time()  # 網頁載入成功，重置心跳計時
+                self.server.last_heartbeat = time.time()  # 載入頁面即視為首次活動
                 self._send_bytes(200, body, "text/html; charset=utf-8")
                 return
             if path == "/pdf":
-                # PDF 以二進位直接傳送，不再 Base64 嵌入 HTML（大檔案不至於吃光記憶體）
+                # PDF 以二進位串流回傳，避免 Base64 嵌進 HTML 造成卡頓與記憶體膨脹
                 try:
                     with open(pdf_file, "rb") as f:
                         pdf_bytes = f.read()
@@ -2901,7 +2937,7 @@ def create_server(pdf_file, xfdf_file, port):
             self.send_error(404, "Not found")
 
         def _send_json(self, status, payload):
-            # 統一回傳格式：成功 {"ok": true, ...}；失敗 {"ok": false, "error": "原因"}
+            # 統一錯誤回傳格式：{"ok": true, ...} 或 {"ok": false, "error": "原因"}
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self._send_bytes(status, body, "application/json; charset=utf-8")
 
@@ -2945,7 +2981,7 @@ def create_server(pdf_file, xfdf_file, port):
                 return
 
             if path == "/clip":
-                # 跨 session 複製：依 ID 回傳原始 XFDF 中未修改的 <freetext> 區塊
+                # 跨 session 複製時依 ID 取得原始 XFDF 中對應的 <freetext> 區塊
                 try:
                     length = int(self.headers.get('Content-Length'))
                 except (TypeError, ValueError):
@@ -2990,17 +3026,17 @@ def create_server(pdf_file, xfdf_file, port):
 
 
 def serve_server(server, on_stopped=None, open_browser=True, heartbeat_timeout=30, startup_grace=8):
-    """在目前執行緒執行伺服器，直到瀏覽器心跳逾時；結束時一定釋放 socket 並呼叫 on_stopped。"""
+    """在背景執行緒執行伺服器，心跳逾時自動關閉並釋放 socket，結束時呼叫 on_stopped。"""
     stop_event = threading.Event()
 
-    # 背景生命週期檢查執行緒：給網頁啟動緩衝後，超過 heartbeat_timeout 秒沒有心跳就關閉伺服器
+    # 預留瀏覽器首次開啟與載入的寬限期，之後超過 heartbeat_timeout 未收到心跳才關閉
     def check_browser_lifecycle():
         if stop_event.wait(startup_grace):
             return
         while not stop_event.wait(2):
             elapsed = time.time() - server.last_heartbeat
             if elapsed > heartbeat_timeout:
-                print(f"【啟動器通知】已超過 {elapsed:.1f} 秒未收到心跳，正在關閉伺服器...")
+                print(f"瀏覽器已失去連線超過 {elapsed:.1f} 秒，正在自動關閉伺服器...")
                 server.shutdown()
                 return
 
@@ -3020,6 +3056,7 @@ def serve_server(server, on_stopped=None, open_browser=True, heartbeat_timeout=3
 def run_server(pdf_file, xfdf_file, port, on_browser_close_callback=None):
     server = create_server(pdf_file, xfdf_file, port)
     serve_server(server, on_browser_close_callback)
+
 
 if __name__ == "__main__":
     launch_ui()
